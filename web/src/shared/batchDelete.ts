@@ -11,6 +11,75 @@ export interface BatchDeleteOutcome {
   failed: Array<{ key: string; message: string }>
 }
 
+export interface CascadableDeleteItem {
+  id: string
+  image_id?: string
+  legacy?: boolean
+}
+
+export interface WorkspaceBatchDeletePlan<T extends CascadableDeleteItem> {
+  directTargets: T[]
+  cascadedByOriginal: Map<string, string[]>
+}
+
+/**
+ * Deduplicates selected variants whose parent original is also selected, since
+ * deleting a workspace original cascades to all of its variants on the server.
+ */
+export function planWorkspaceBatchDelete<T extends CascadableDeleteItem>(
+  selected: T[]
+): WorkspaceBatchDeletePlan<T> {
+  const selectedOriginals = new Set<string>()
+  for (const item of selected) {
+    if (!item.legacy && !item.image_id) {
+      selectedOriginals.add(item.id)
+    }
+  }
+
+  const directTargets: T[] = []
+  const cascadedByOriginal = new Map<string, string[]>()
+  for (const item of selected) {
+    if (!item.legacy && item.image_id && selectedOriginals.has(item.image_id)) {
+      const children = cascadedByOriginal.get(item.image_id)
+      if (children) children.push(item.id)
+      else cascadedByOriginal.set(item.image_id, [item.id])
+      continue
+    }
+    directTargets.push(item)
+  }
+
+  return { directTargets, cascadedByOriginal }
+}
+
+/**
+ * Expands a batch delete outcome to reflect variants that were removed (or
+ * blocked) together with their parent original.
+ */
+export function expandWorkspaceBatchDeleteOutcome(
+  outcome: BatchDeleteOutcome,
+  cascadedByOriginal: Map<string, string[]>
+): BatchDeleteOutcome {
+  if (cascadedByOriginal.size === 0) return outcome
+
+  const succeeded = [...outcome.succeeded]
+  for (const id of outcome.succeeded) {
+    const children = cascadedByOriginal.get(id)
+    if (children) succeeded.push(...children)
+  }
+
+  const failed = [...outcome.failed]
+  for (const entry of outcome.failed) {
+    const children = cascadedByOriginal.get(entry.key)
+    if (children) {
+      for (const childId of children) {
+        failed.push({ key: childId, message: entry.message })
+      }
+    }
+  }
+
+  return { succeeded, failed }
+}
+
 /**
  * Deletes many items through the single-item admin endpoints, a few at a time.
  * The backend has no bulk-delete route, so failures are collected per item rather

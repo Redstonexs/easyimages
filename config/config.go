@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -151,9 +153,6 @@ type Config struct {
 	DefaultStorageSource string                `json:"default_storage_source"`
 	StorageSources       []StorageSourceConfig `json:"storage_sources"`
 	Port                 int                   `json:"port"`
-
-	// 运行时配置
-	mu sync.RWMutex `json:"-"`
 }
 
 type StorageSourceConfig struct {
@@ -181,6 +180,8 @@ var (
 	currentConfig *Config
 	apiKeys       map[string]*APIKey
 	configMu      sync.RWMutex
+	configSaveMu  sync.Mutex
+	liveSnapshots sync.Map // map[*Config]*atomic.Pointer[Config]
 )
 
 func Load() (*Config, error) {
@@ -252,10 +253,77 @@ func Save(cfg *Config) error {
 	return writeFileAtomic("config/config.json", data, 0644)
 }
 
+// Clone returns a copy of cfg with independent slices so callers can stage
+// updates and persist them before mutating the live configuration.
+func (cfg *Config) Clone() *Config {
+	if cfg == nil {
+		return nil
+	}
+	clone := *cfg
+	clone.PublicList = slices.Clone(cfg.PublicList)
+	clone.StorageSources = slices.Clone(cfg.StorageSources)
+	return &clone
+}
+
+// Snapshot returns the latest immutable committed configuration for cfg.
+// Readers should use Snapshot before accessing fields when cfg may be updated
+// concurrently via Update.
+func Snapshot(cfg *Config) *Config {
+	if cfg == nil {
+		return Get()
+	}
+	if slotAny, ok := liveSnapshots.Load(cfg); ok {
+		if snap := slotAny.(*atomic.Pointer[Config]).Load(); snap != nil {
+			return snap
+		}
+	}
+	return cfg
+}
+
+func storeSnapshot(base, next *Config) {
+	slot := &atomic.Pointer[Config]{}
+	slot.Store(next)
+	actual, loaded := liveSnapshots.LoadOrStore(base, slot)
+	if loaded {
+		actual.(*atomic.Pointer[Config]).Store(next)
+	}
+}
+
+// Update serializes configuration writes, stages changes onto a copy of the
+// current snapshot, writes config/config.json first, and atomically publishes
+// the new immutable snapshot only if Save succeeds.
+func Update(cfg *Config, apply func(*Config) error) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	configSaveMu.Lock()
+	defer configSaveMu.Unlock()
+
+	next := Snapshot(cfg).Clone()
+	if err := apply(next); err != nil {
+		return err
+	}
+	if err := Save(next); err != nil {
+		return err
+	}
+	storeSnapshot(cfg, next)
+	configMu.RLock()
+	global := currentConfig
+	configMu.RUnlock()
+	if global != nil && global != cfg && Snapshot(global) == cfg {
+		storeSnapshot(global, next)
+	}
+	return nil
+}
+
 func Get() *Config {
 	configMu.RLock()
-	defer configMu.RUnlock()
-	return currentConfig
+	base := currentConfig
+	configMu.RUnlock()
+	if base == nil {
+		return nil
+	}
+	return Snapshot(base)
 }
 
 func LoadAPIKeys() (map[string]*APIKey, error) {

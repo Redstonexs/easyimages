@@ -1,65 +1,204 @@
 name: Release
 
+# Release flow:
+#   git tag vX.Y.Z && git push origin vX.Y.Z
+# Required repository secrets (for Docker Hub):
+#   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
+
 on:
+  push:
+    tags:
+      - 'v[0-9]*'
+    branches:
+      - dev
   workflow_dispatch:
-    inputs:
-      bump:
-        description: 'Version bump type'
-        required: true
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/master'
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      is_latest: ${{ steps.meta.outputs.is_latest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate release tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Unsupported release tag: $TAG (expected vX.Y.Z or vX.Y.Z-prerelease)" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
-          ref: master
+          fetch-tags: true
 
-      - name: Read current version
-        id: version
+      - name: Resolve release metadata
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          CURRENT=$(grep -oP 'Version\s*=\s*"\K[0-9]+\.[0-9]+\.[0-9]+' config/config.go)
-          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-          case "${{ inputs.bump }}" in
-            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-            patch) PATCH=$((PATCH + 1)) ;;
-          esac
-          NEW="${MAJOR}.${MINOR}.${PATCH}"
-          echo "new=$NEW" >> "$GITHUB_OUTPUT"
-          echo "Bumping $CURRENT -> $NEW (${{ inputs.bump }})"
+          set -euo pipefail
+          IS_PRERELEASE="false"
+          IS_LATEST="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            HIGHEST=$({ git tag -l 'v*'; printf '%s\n' "$TAG"; } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [[ "$HIGHEST" == "$TAG" ]]; then
+              IS_LATEST="true"
+            fi
+          fi
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "is_latest=$IS_LATEST" >> "$GITHUB_OUTPUT"
 
-      - name: Update config.go
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          cache: npm
+
+      - name: Verify and build frontend
         run: |
-          sed -i 's/Version = "${{ steps.version.outputs.current }}"/Version = "${{ steps.version.outputs.new }}"/' config/config.go
-          grep 'Version =' config/config.go
+          sh scripts/setup-npm.sh
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
 
-      - name: Commit and tag
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify backend
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add config/config.go
-          git commit -m "release: v${{ steps.version.outputs.new }}"
-          git tag "v${{ steps.version.outputs.new }}"
-          git push origin master --tags
+          go vet ./...
+          go test ./...
 
-      - name: Create GitHub Release
+      - name: Package release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p dist
+
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            BIN="easyimage"
+            [[ "$GOOS" == "windows" ]] && BIN="easyimage.exe"
+
+            NAME="easyimage-${TAG}-${GOOS}-${GOARCH}"
+            STAGE="${TMP_DIR}/${NAME}"
+            mkdir -p "$STAGE"
+
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath \
+              -ldflags="-s -w -X easyimage/config.Version=${VERSION}" \
+              -o "${STAGE}/${BIN}" .
+
+            cp -r public templates "$STAGE/"
+            [[ -f LICENSE ]] && cp LICENSE "$STAGE/"
+            [[ -f README.md ]] && cp README.md "$STAGE/"
+
+            if [[ "$GOOS" == "windows" ]]; then
+              (cd "$TMP_DIR" && zip -qr "${GITHUB_WORKSPACE}/dist/${NAME}.zip" "$NAME")
+            else
+              tar -czf "dist/${NAME}.tar.gz" -C "$TMP_DIR" "$NAME"
+            fi
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+          ls -lh dist
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          IS_LATEST: ${{ steps.meta.outputs.is_latest }}
         run: |
-          gh release create "v${{ steps.version.outputs.new }}" \
-            --title "v${{ steps.version.outputs.new }}" \
-            --generate-notes
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            FLAGS=(--title "$TAG" --generate-notes --verify-tag)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease --latest=false)
+            elif [[ "$IS_LATEST" == "true" ]]; then
+              FLAGS+=(--latest=true)
+            else
+              FLAGS+=(--latest=false)
+            fi
+            gh release create "$TAG" dist/* "${FLAGS[@]}"
+          fi
+
+  docker:
+    name: Docker Image
+    needs: [release]
+    if: >-
+      !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success') ||
+        github.ref == 'refs/heads/dev'
+      )
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: redstonexs/easyimages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve build version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=sha,prefix=dev-,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=v${{ steps.ver.outputs.version }},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ needs.release.outputs.is_latest == 'true' }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,mode=max,scope=docker

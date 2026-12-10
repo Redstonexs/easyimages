@@ -123,7 +123,7 @@ func readLegacyFolders(cfg *config.Config) map[string]workspaceFolder {
 	})
 
 	service.OpenMetadataSnapshot().ForEach(func(source string, record service.ImageMetadata) bool {
-		if record.StorageType != "s3" || record.URL == "" {
+		if record.StorageType != "s3" || resolvedS3MetadataURL(cfg, record) == "" {
 			return true
 		}
 		rel, ok := strings.CutPrefix(source, prefix)
@@ -263,7 +263,7 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 	}
 
 	metaIdx.ForEach(func(source string, record service.ImageMetadata) bool {
-		if record.StorageType != "s3" || record.URL == "" || localPaths[source] {
+		if record.StorageType != "s3" || resolvedS3MetadataURL(cfg, record) == "" || localPaths[source] {
 			return true
 		}
 		rel, ok := strings.CutPrefix(source, prefix)
@@ -353,7 +353,7 @@ func findLegacyImageByID(cfg *config.Config, id string) (workspaceAsset, bool) {
 	}
 
 	service.OpenMetadataSnapshot().ForEach(func(source string, record service.ImageMetadata) bool {
-		if record.StorageType != "s3" || record.URL == "" {
+		if record.StorageType != "s3" || resolvedS3MetadataURL(cfg, record) == "" {
 			return true
 		}
 		if legacyAssetID(source) != id {
@@ -441,7 +441,7 @@ func hasLegacyFolder(cfg *config.Config, folder string) bool {
 	folderPrefix := folder + "/"
 	found := false
 	service.OpenMetadataSnapshot().ForEach(func(source string, record service.ImageMetadata) bool {
-		if record.StorageType != "s3" || record.URL == "" {
+		if record.StorageType != "s3" || resolvedS3MetadataURL(cfg, record) == "" {
 			return true
 		}
 		rel, ok := strings.CutPrefix(source, prefix)
@@ -455,6 +455,19 @@ func hasLegacyFolder(cfg *config.Config, folder string) bool {
 		return true
 	})
 	return found
+}
+
+func resolvedS3MetadataURL(cfg *config.Config, record service.ImageMetadata) string {
+	if record.URL != "" {
+		return record.URL
+	}
+	if record.StorageType != "s3" || record.ObjectKey == "" || cfg == nil {
+		return ""
+	}
+	if source, ok := cfg.StorageSourceByID(record.StorageSource); ok && source.Type == "s3" {
+		return storage.PublicURL(source, record.ObjectKey)
+	}
+	return ""
 }
 
 func legacyAsset(cfg *config.Config, source, folder, contentType string, size int64, modifiedAt time.Time, metadata service.ImageMetadata) workspaceAsset {
@@ -485,7 +498,7 @@ func (h workspaceHTTP) useLegacyFolder(actor workspace.Identity, owner, folder s
 	if !legacyOwner(actor, owner) || !workspace.ValidFolderPath(folder) {
 		return false, nil
 	}
-	if !hasLegacyFolder(h.cfg, folder) {
+	if !hasLegacyFolder(h.currentConfig(), folder) {
 		return false, nil
 	}
 	_, err := h.store.CreateFolder(actor, owner, folder)

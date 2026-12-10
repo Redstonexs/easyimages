@@ -122,6 +122,30 @@ func TestIsAllowedExtensionHandlesWhitespaceAndCase(t *testing.T) {
 	}
 }
 
+func TestIsAllowedExtensionConsistentBetweenHomeAndWorkspace(t *testing.T) {
+	cfg := &config.Config{
+		Path:        "/i/",
+		StoragePath: "Y/m/d/",
+		Extensions:  "jpg, PNG , .WebP",
+	}
+	local := config.StorageSourceConfig{ID: "local", Type: "local", Enabled: true}
+
+	for _, name := range []string{"photo.png", "PHOTO.PNG", "banner.webp", "clip.JPG"} {
+		if !IsAllowedExtension(name, cfg) {
+			t.Fatalf("IsAllowedExtension(%q) = false, want true", name)
+		}
+		if _, err := BuildUploadTarget(name, cfg, local); err != nil {
+			t.Fatalf("BuildUploadTarget(%q) error = %v, want allowed", name, err)
+		}
+	}
+	if IsAllowedExtension("script.exe", cfg) {
+		t.Fatal("IsAllowedExtension accepted disallowed extension")
+	}
+	if _, err := BuildUploadTarget("script.exe", cfg, local); err == nil {
+		t.Fatal("BuildUploadTarget accepted disallowed extension")
+	}
+}
+
 func prependFakeCwebp(t *testing.T) {
 	t.Helper()
 

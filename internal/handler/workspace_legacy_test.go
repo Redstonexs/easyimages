@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"easyimage/config"
 	"easyimage/internal/workspace"
 )
 
@@ -174,5 +175,42 @@ func TestWorkspaceIncludesLegacyImagesAndFoldersForAdministrator(t *testing.T) {
 	}
 	if hasLegacyFolder(cfg, "cache") || hasLegacyFolder(cfg, "webp") || hasLegacyFolder(cfg, "does-not-exist") {
 		t.Fatal("hasLegacyFolder accepted an internal or nonexistent folder")
+	}
+}
+
+func TestLegacyWorkspaceResolvesAWSS3URLWhenMetadataURLIsEmpty(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := workspaceTestConfig()
+	cfg.StorageSources = []config.StorageSourceConfig{
+		{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+		{ID: "aws-s3", Name: "AWS S3", Type: "s3", Enabled: true, S3Bucket: "my-bucket", S3Region: "us-east-1"},
+	}
+	if err := os.MkdirAll("admin/logs/metadata", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("admin/logs/metadata/2026-06.json", []byte(`{
+		"/i/aws/photo.jpg": {
+			"path": "/i/aws/photo.jpg",
+			"original_name": "photo.jpg",
+			"size": 321,
+			"uploaded_at": "2026-06-05 12:00:00",
+			"storage_source": "aws-s3",
+			"storage_type": "s3",
+			"object_key": "aws/photo.jpg",
+			"url": ""
+		}
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	images := readLegacyImages(cfg, nil)
+	if len(images) != 1 {
+		t.Fatalf("readLegacyImages() count = %d, want 1", len(images))
+	}
+	for _, item := range images {
+		want := "https://my-bucket.s3.us-east-1.amazonaws.com/aws/photo.jpg"
+		if item.URL != want {
+			t.Fatalf("item.URL = %q, want %q", item.URL, want)
+		}
 	}
 }

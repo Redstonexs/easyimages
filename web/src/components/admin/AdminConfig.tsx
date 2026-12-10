@@ -18,6 +18,7 @@ import { formatSize } from '@/shared/format'
 import { normalizeStorageSources, validateStorageSources } from '@/shared/storageSources'
 import { fetchCached, getCached, setCached } from '@/shared/swrCache'
 import { useDelayedLoading } from '@/shared/useDelayedLoading'
+import { PasswordInput } from '@/components/PasswordInput'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -28,6 +29,32 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import StorageSourcesEditor from '@/components/admin/StorageSourcesEditor'
+
+const BYTES_PER_MIB = 1024 * 1024
+const MAX_SIZE_PRESETS_MB = [5, 10, 20, 50, 100]
+
+function bytesToMBString(bytes: number): string {
+  if (!bytes || bytes <= 0) return ''
+  return String(Math.round((bytes / BYTES_PER_MIB) * 100) / 100)
+}
+
+function colorPickerHex(raw: string): string {
+  const trimmed = raw.trim()
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase()
+  if (/^#[0-9a-fA-F]{8}$/.test(trimmed)) return trimmed.slice(0, 7).toLowerCase()
+  if (/^#[0-9a-fA-F]{3,4}$/.test(trimmed)) {
+    const r = trimmed[1]
+    const g = trimmed[2]
+    const b = trimmed[3]
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase()
+  }
+  const rgbMatch = trimmed.match(/^(?:rgba?\(\s*)?(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)?$/i)
+  if (rgbMatch) {
+    const toHex = (value: string) => Math.min(255, Math.max(0, Number(value))).toString(16).padStart(2, '0')
+    return `#${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`
+  }
+  return '#ffffff'
+}
 
 const WATERMARK_POSITIONS: Array<{ pos: number; label: string }> = [
   { pos: 1, label: '左上' },
@@ -57,6 +84,7 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
   }, [initialOverview])
 
   const [loading, setLoading] = useState(!initialOverview)
+  const [activeTab, setActiveTab] = useState('site')
   const [saving, setSaving] = useState(false)
   const [converting, setConverting] = useState(false)
   const [uploadingIcon, setUploadingIcon] = useState(false)
@@ -64,6 +92,9 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
   const overviewRef = useRef(overview)
   overviewRef.current = overview
   const [config, setConfig] = useState<AdminConfigType | null>(initialNormalizedConfig)
+  const [maxSizeMBInput, setMaxSizeMBInput] = useState(() =>
+    initialNormalizedConfig ? bytesToMBString(initialNormalizedConfig.maxSize) : ''
+  )
   const [snapshot, setSnapshot] = useState(() => (initialNormalizedConfig ? JSON.stringify(initialNormalizedConfig) : ''))
   const siteIconInputRef = useRef<HTMLInputElement>(null)
   const showSkeleton = useDelayedLoading(loading)
@@ -107,6 +138,7 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
         setOverview(data)
         if (!dirtyRef.current) {
           setConfig(normalized)
+          setMaxSizeMBInput(bytesToMBString(normalized.maxSize))
           setSnapshot(JSON.stringify(normalized))
         }
       } catch (error) {
@@ -142,6 +174,7 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
     }
     const storageErrors = validateStorageSources(normalizedSources, nextConfig.default_storage_source)
     if (storageErrors.length) {
+      setActiveTab('storage')
       onNotice(storageErrors[0], 'danger')
       return
     }
@@ -150,6 +183,7 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
       const result = await adminApi.saveConfig(nextConfig)
       result.config.storage_sources = normalizeStorageSources(result.config.storage_sources)
       setConfig(result.config)
+      setMaxSizeMBInput(bytesToMBString(result.config.maxSize))
       setSnapshot(JSON.stringify(result.config))
       if (overviewRef.current) {
         const nextOverview = { ...overviewRef.current, config: result.config }
@@ -167,7 +201,9 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
   function resetChanges() {
     if (!snapshot) return
     try {
-      setConfig(JSON.parse(snapshot) as AdminConfigType)
+      const parsed = JSON.parse(snapshot) as AdminConfigType
+      setConfig(parsed)
+      setMaxSizeMBInput(bytesToMBString(parsed.maxSize))
       onNotice('已还原未保存的更改', 'info')
     } catch {
       // Ignore malformed snapshot.
@@ -197,11 +233,11 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
     }
   }
 
-  async function uploadSiteIcon() {
-    if (!config) return
-    const file = siteIconInputRef.current?.files?.[0]
+  async function uploadSiteIcon(selectedFile?: File) {
+    if (!config || uploadingIcon) return
+    const file = selectedFile || siteIconInputRef.current?.files?.[0]
     if (!file) {
-      onNotice('请选择图标文件', 'warning')
+      siteIconInputRef.current?.click()
       return
     }
     const formData = new FormData()
@@ -287,8 +323,8 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
         </Card>
       </div>
 
-      <Tabs defaultValue="site" className="space-y-4">
-        <TabsList className="w-full sm:w-fit">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
+        <TabsList className="no-scrollbar w-full justify-start overflow-x-auto sm:w-fit">
           <TabsTrigger value="site">站点与图标</TabsTrigger>
           <TabsTrigger value="upload">上传与 WebP</TabsTrigger>
           <TabsTrigger value="watermark">水印</TabsTrigger>
@@ -342,17 +378,31 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
               <div className="checker-well grid size-16 shrink-0 place-items-center rounded-xl border">
                 <img src={config.site_icon} alt="当前网站图标" className="size-9 object-contain" />
               </div>
-              <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center">
-                <Input
+              <div className="flex flex-1 flex-wrap items-center gap-3">
+                <input
                   ref={siteIconInputRef}
                   type="file"
                   accept=".ico,.png,.svg,image/x-icon,image/png,image/svg+xml"
                   aria-label="选择网站图标"
+                  className="sr-only"
+                  onChange={e => {
+                    const file = e.target.files?.[0]
+                    if (file) void uploadSiteIcon(file)
+                  }}
                 />
-                <Button type="button" variant="outline" disabled={uploadingIcon} onClick={() => void uploadSiteIcon()} className="shrink-0">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={uploadingIcon}
+                  onClick={() => siteIconInputRef.current?.click()}
+                  className="shrink-0"
+                >
                   {uploadingIcon ? <Loader2 className="size-4 animate-spin" /> : <Upload className="size-4" />}
-                  {uploadingIcon ? '上传中...' : '上传图标'}
+                  {uploadingIcon ? '上传中...' : '选择并上传图标'}
                 </Button>
+                <span className="text-xs text-muted-foreground">
+                  选择 ICO、PNG 或 SVG 后自动生效，无需再次保存配置。
+                </span>
               </div>
             </CardContent>
           </Card>
@@ -379,19 +429,62 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
-                  <Label htmlFor="cfg-max-size">
-                    最大上传大小（字节 · 当前 {formatSize(config.maxSize || 0)}）
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="cfg-max-size">最大上传大小（MB）</Label>
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {formatSize(config.maxSize || 0)}
+                    </span>
+                  </div>
                   <Input
                     id="cfg-max-size"
                     type="number"
-                    min={1}
-                    value={config.maxSize || ''}
-                    onChange={e => updateField('maxSize', e.target.value === '' ? 0 : Number(e.target.value))}
+                    min={0.1}
+                    step="any"
+                    value={maxSizeMBInput}
+                    onChange={e => {
+                      const raw = e.target.value
+                      setMaxSizeMBInput(raw)
+                      const mb = Number(raw)
+                      if (raw !== '' && Number.isFinite(mb) && mb > 0) {
+                        updateField('maxSize', Math.max(1024, Math.round(mb * BYTES_PER_MIB)))
+                      }
+                    }}
                     onBlur={() => {
-                      if (config.maxSize <= 0) updateField('maxSize', overview?.config.maxSize || 5 * 1024 * 1024)
+                      const mb = Number(maxSizeMBInput)
+                      if (!Number.isFinite(mb) || mb <= 0) {
+                        const fallback = overview?.config.maxSize || 10 * BYTES_PER_MIB
+                        updateField('maxSize', fallback)
+                        setMaxSizeMBInput(bytesToMBString(fallback))
+                      } else {
+                        const bytes = Math.max(1024, Math.round(mb * BYTES_PER_MIB))
+                        updateField('maxSize', bytes)
+                        setMaxSizeMBInput(bytesToMBString(bytes))
+                      }
                     }}
                   />
+                  <div className="flex flex-wrap items-center gap-1">
+                    {MAX_SIZE_PRESETS_MB.map(mb => {
+                      const presetBytes = mb * BYTES_PER_MIB
+                      const active = config.maxSize === presetBytes
+                      return (
+                        <button
+                          key={mb}
+                          type="button"
+                          onClick={() => {
+                            updateField('maxSize', presetBytes)
+                            setMaxSizeMBInput(String(mb))
+                          }}
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                            active
+                              ? 'border-foreground bg-foreground text-background'
+                              : 'bg-muted/40 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                          }`}
+                        >
+                          {mb} MB
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="cfg-quality">压缩质量（1-100）</Label>
@@ -578,11 +671,22 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor="cfg-water-color">文字颜色</Label>
-                        <Input
-                          id="cfg-water-color"
-                          value={config.textColor}
-                          onChange={e => updateField('textColor', e.target.value)}
-                        />
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            aria-label="选择水印颜色"
+                            value={colorPickerHex(config.textColor)}
+                            onChange={e => updateField('textColor', e.target.value)}
+                            className="h-9 w-11 shrink-0 cursor-pointer rounded-md border border-input bg-background p-1"
+                          />
+                          <Input
+                            id="cfg-water-color"
+                            value={config.textColor}
+                            placeholder="#ffffff 或 rgba(255,255,255,0.7)"
+                            onChange={e => updateField('textColor', e.target.value)}
+                            className="font-mono text-xs"
+                          />
+                        </div>
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor="cfg-water-size">文字大小（px）</Label>
@@ -675,9 +779,8 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor="cfg-turnstile-secret">Turnstile Secret Key</Label>
-                        <Input
+                        <PasswordInput
                           id="cfg-turnstile-secret"
-                          type="password"
                           autoComplete="new-password"
                           value={config.turnstile_secret_key || ''}
                           onChange={e => updateField('turnstile_secret_key', e.target.value)}
@@ -701,9 +804,8 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor="cfg-recaptcha-secret">reCAPTCHA Secret Key</Label>
-                        <Input
+                        <PasswordInput
                           id="cfg-recaptcha-secret"
-                          type="password"
                           autoComplete="new-password"
                           value={config.recaptcha_secret_key || ''}
                           onChange={e => updateField('recaptcha_secret_key', e.target.value)}
@@ -737,9 +839,8 @@ export default function AdminConfig({ onNotice, onDirtyChange }: AdminConfigProp
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor="cfg-cap-secret">Cap Secret Key</Label>
-                        <Input
+                        <PasswordInput
                           id="cfg-cap-secret"
-                          type="password"
                           autoComplete="new-password"
                           value={config.cap_secret_key || ''}
                           onChange={e => updateField('cap_secret_key', e.target.value)}

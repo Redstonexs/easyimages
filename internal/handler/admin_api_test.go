@@ -3,13 +3,20 @@ package handler
 import (
 	"bytes"
 	"easyimage/config"
+	"easyimage/internal/middleware"
+	"easyimage/internal/service"
+	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -85,6 +92,7 @@ func TestValidateAdminStorageSourcesAcceptsExistingS3Secret(t *testing.T) {
 			Name:          "S3 主源",
 			Type:          "s3",
 			Enabled:       true,
+			S3Region:      "us-east-1",
 			S3Bucket:      "images",
 			S3AccessKeyID: "access-key",
 		},
@@ -174,8 +182,8 @@ func TestAdminSiteIconUploadSavesIconAndConfig(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
-	if !strings.HasPrefix(cfg.SiteIcon, "/favicon.ico?v=") {
-		t.Fatalf("SiteIcon = %q, want cache-busted favicon URL", cfg.SiteIcon)
+	if !strings.HasPrefix(config.Snapshot(cfg).SiteIcon, "/favicon.ico?v=") {
+		t.Fatalf("SiteIcon = %q, want cache-busted favicon URL", config.Snapshot(cfg).SiteIcon)
 	}
 	if _, err := os.Stat(filepath.Join("config", "site-icon", "favicon.png")); err != nil {
 		t.Fatalf("uploaded icon was not saved: %v", err)
@@ -302,5 +310,275 @@ func TestFilerRedirectsToWorkspaceFilesTab(t *testing.T) {
 	}
 	if got := w.Header().Get("Location"); got != "/admin/workspace?tab=files" {
 		t.Fatalf("Location = %q, want /admin/workspace?tab=files", got)
+	}
+}
+
+func TestAdminConfigSaveFailureDoesNotMutateLiveConfig(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// Blocking "config" with a regular file makes config.Save fail cleanly.
+	if err := os.WriteFile("config", []byte("not-a-dir"), 0644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		Title:                "Before",
+		MustLogin:            1,
+		DefaultStorageSource: "local",
+		StorageSources: []config.StorageSourceConfig{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+		},
+	}
+
+	body := `{"title":"After","mustLogin":0,"default_storage_source":"local","storage_sources":[{"id":"local","name":"本地存储","type":"local","enabled":true}]}`
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/admin/api/config", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	AdminConfigSaveAPI(cfg)(c)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d, body = %s", w.Code, http.StatusInternalServerError, w.Body.String())
+	}
+	if cfg.Title != "Before" || cfg.MustLogin != 1 {
+		t.Fatalf("live config was mutated after failed save: Title=%q MustLogin=%d", cfg.Title, cfg.MustLogin)
+	}
+}
+
+func TestDeleteByHashDeletesS3ImageEvenWhenRecycleEnabled(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	var deletedPath string
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		deletedPath = r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer s3Server.Close()
+
+	cfg := &config.Config{
+		Path:         "/i/",
+		Domain:       "https://img.example.com",
+		Password:     "test-password-hash",
+		ImageRecycle: 1,
+		StorageSources: []config.StorageSourceConfig{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+			{
+				ID:                "s3-main",
+				Name:              "S3",
+				Type:              "s3",
+				Enabled:           true,
+				S3Endpoint:        s3Server.URL,
+				S3Region:          "auto",
+				S3Bucket:          "images",
+				S3AccessKeyID:     "ak",
+				S3AccessKeySecret: "sk",
+				S3ForcePathStyle:  true,
+			},
+		},
+	}
+
+	const relPath = "/i/2026/06/05/remote.jpg"
+	service.SaveImageMetadataWithStorage(
+		relPath, "remote.jpg", 123, "web",
+		time.Date(2026, 6, 5, 10, 0, 0, 0, time.UTC),
+		"s3-main", "s3", "2026/06/05/remote.jpg",
+		s3Server.URL+"/images/2026/06/05/remote.jpg",
+		s3Server.URL+"/images/2026/06/05/remote.jpg",
+	)
+
+	hash := service.EncryptHash(relPath, cfg.Password)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/app/del_hash", DeleteByHash(cfg))
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/app/del_hash?hash="+hash, nil)
+	r.ServeHTTP(w, req)
+
+	var resp struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, w.Body.String())
+	}
+	if resp.Code != http.StatusOK {
+		t.Fatalf("resp = %+v, want code 200", resp)
+	}
+	if deletedPath != "/images/2026/06/05/remote.jpg" {
+		t.Fatalf("S3 DELETE path = %q, want /images/2026/06/05/remote.jpg", deletedPath)
+	}
+	if _, ok := service.FindImageMetadata(relPath); ok {
+		t.Fatal("metadata still exists after S3 delete by hash")
+	}
+}
+
+func TestValidateAdminStorageSourcesRejectsAutoRegionForDefaultAWS(t *testing.T) {
+	for _, region := range []string{"", "auto", "AUTO"} {
+		payloads := []adminStorageSourcePayload{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+			{
+				ID:                "aws-main",
+				Name:              "AWS S3",
+				Type:              "s3",
+				Enabled:           true,
+				S3Region:          region,
+				S3Bucket:          "images",
+				S3AccessKeyID:     "ak",
+				S3AccessKeySecret: "sk",
+			},
+		}
+		if err := validateAdminStorageSources(nil, payloads, "local"); err == nil {
+			t.Fatalf("expected error for AWS default endpoint with region %q", region)
+		}
+	}
+
+	// Custom endpoint (e.g. Cloudflare R2) may keep "auto" or omit region.
+	customPayloads := []adminStorageSourcePayload{
+		{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+		{
+			ID:                "r2-main",
+			Name:              "R2",
+			Type:              "s3",
+			Enabled:           true,
+			S3Endpoint:        "https://account.r2.cloudflarestorage.com",
+			S3Region:          "auto",
+			S3Bucket:          "images",
+			S3AccessKeyID:     "ak",
+			S3AccessKeySecret: "sk",
+		},
+	}
+	if err := validateAdminStorageSources(nil, customPayloads, "r2-main"); err != nil {
+		t.Fatalf("custom endpoint with auto region failed: %v", err)
+	}
+}
+
+func TestInstallActionRejectsOverlongOrEmptyPassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for name, password := range map[string]string{
+		"empty":         "",
+		"over 72 bytes": strings.Repeat("a", 73),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.MkdirAll("config", 0755); err != nil {
+				t.Fatalf("mkdir config: %v", err)
+			}
+
+			cfg := &config.Config{
+				Domain:   "http://127.0.0.1:8080",
+				User:     "admin",
+				Password: "default-sha256-hash",
+			}
+
+			form := url.Values{
+				"domain":   {"https://img.example.com"},
+				"user":     {"root"},
+				"password": {password},
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/install/", strings.NewReader(form.Encode()))
+			c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+			InstallAction(cfg)(c)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+			}
+			if _, err := os.Stat(filepath.Join("config", "install.lock")); !os.IsNotExist(err) {
+				t.Fatalf("install.lock should not be created on rejected password, stat err = %v", err)
+			}
+			if snap := config.Snapshot(cfg); snap.Password != "default-sha256-hash" || snap.User != "admin" {
+				t.Fatalf("config should remain untouched after failed install: %+v", snap)
+			}
+		})
+	}
+}
+
+func TestConcurrentConfigSaveAndMiddlewareReads(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	gin.SetMode(gin.TestMode)
+
+	cfg := &config.Config{
+		Title:                "Initial",
+		Domain:               "https://img.example.com",
+		MustLogin:            0,
+		HotlinkProtect:       1,
+		HotlinkDomains:       "example.com",
+		DefaultStorageSource: "local",
+		StorageSources: []config.StorageSourceConfig{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+		},
+	}
+
+	checkLogin := middleware.CheckLogin(cfg)
+	hotlink := middleware.HotlinkProtection(cfg)
+	getConfig := AdminConfigAPI(cfg)
+	saveConfig := AdminConfigSaveAPI(cfg)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Request = httptest.NewRequest(http.MethodGet, "/app/upload", nil)
+					checkLogin(c)
+
+					w2 := httptest.NewRecorder()
+					c2, _ := gin.CreateTestContext(w2)
+					c2.Request = httptest.NewRequest(http.MethodGet, "/i/test.png", nil)
+					c2.Request.Header.Set("Referer", "https://example.com/post")
+					hotlink(c2)
+
+					w3 := httptest.NewRecorder()
+					c3, _ := gin.CreateTestContext(w3)
+					c3.Request = httptest.NewRequest(http.MethodGet, "/admin/api/config", nil)
+					getConfig(c3)
+				}
+			}
+		}()
+	}
+
+	for i := 1; i <= 15; i++ {
+		body := fmt.Sprintf(
+			`{"title":"T%d","mustLogin":%d,"hotlink_protect":1,"hotlink_domains":"example.com,site%d.test","default_storage_source":"local","storage_sources":[{"id":"local","name":"本地存储","type":"local","enabled":true}]}`,
+			i, i%2, i,
+		)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/admin/api/config", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		saveConfig(c)
+		if w.Code != http.StatusOK {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("save %d status = %d, body = %s", i, w.Code, w.Body.String())
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	if snap := config.Snapshot(cfg); snap.Title != "T15" || snap.MustLogin != 1 {
+		t.Fatalf("final snapshot = %+v", snap)
 	}
 }

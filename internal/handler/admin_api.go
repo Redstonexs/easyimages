@@ -127,6 +127,7 @@ type adminFilerData struct {
 
 func AdminOverviewAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		stats := service.CollectDirStats("." + cfg.Path)
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, adminOverviewPayload{
@@ -141,6 +142,7 @@ func AdminOverviewAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminConfigAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, adminConfigFromConfig(cfg))
 	}
@@ -153,19 +155,28 @@ func AdminConfigSaveAPI(cfg *config.Config) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"result": "error", "msg": "参数错误"})
 			return
 		}
-		if err := validateAdminStorageSources(cfg.StorageSources, req.StorageSources, req.DefaultStorageSource); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"result": "error", "msg": err.Error()})
+		var validationErr error
+		var saved adminConfigPayload
+		err := config.Update(cfg, func(next *config.Config) error {
+			if err := validateAdminStorageSources(next.StorageSources, req.StorageSources, req.DefaultStorageSource); err != nil {
+				validationErr = err
+				return err
+			}
+			applyAdminConfigPayload(next, req)
+			saved = adminConfigFromConfig(next)
+			return nil
+		})
+		if validationErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"result": "error", "msg": validationErr.Error()})
 			return
 		}
-
-		applyAdminConfigPayload(cfg, req)
-		if err := config.Save(cfg); err != nil {
+		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"result": "error", "msg": "保存失败"})
 			return
 		}
 
 		c.Header("Cache-Control", "no-store")
-		c.JSON(http.StatusOK, gin.H{"result": "success", "msg": "保存成功", "config": adminConfigFromConfig(cfg)})
+		c.JSON(http.StatusOK, gin.H{"result": "success", "msg": "保存成功", "config": saved})
 	}
 }
 
@@ -222,14 +233,17 @@ func AdminSiteIconUploadAPI(cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		cfg.SiteIcon = fmt.Sprintf("/favicon.ico?v=%d", time.Now().Unix())
-		if err := config.Save(cfg); err != nil {
+		siteIcon := fmt.Sprintf("/favicon.ico?v=%d", time.Now().Unix())
+		if err := config.Update(cfg, func(next *config.Config) error {
+			next.SiteIcon = siteIcon
+			return nil
+		}); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"result": "error", "message": "保存配置失败"})
 			return
 		}
 
 		c.Header("Cache-Control", "no-store")
-		c.JSON(http.StatusOK, gin.H{"result": "success", "message": "图标已更新", "site_icon": cfg.SiteIcon, "content_type": contentType})
+		c.JSON(http.StatusOK, gin.H{"result": "success", "message": "图标已更新", "site_icon": siteIcon, "content_type": contentType})
 	}
 }
 
@@ -258,6 +272,7 @@ func AdminBatchWebPAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminChartAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		payload := adminChartPayloadFromConfig(cfg)
 		c.Header("Cache-Control", "private, max-age=30")
 		c.JSON(http.StatusOK, payload)
@@ -266,6 +281,7 @@ func AdminChartAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminHistoryAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		payload, err := adminHistoryPayload(c, cfg)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -278,6 +294,7 @@ func AdminHistoryAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminHistoryDeleteAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		var req struct {
 			URL  string `json:"url"`
 			Mode string `json:"mode"`
@@ -312,6 +329,7 @@ func AdminHistoryDeleteAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminFilerAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		payload, err := adminFilerPayload(c, cfg)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -576,6 +594,12 @@ func validateAdminStorageSources(
 		if strings.TrimSpace(item.S3Bucket) == "" {
 			return fmt.Errorf("存储源 %q 启用时必须填写 Bucket", id)
 		}
+		if strings.TrimSpace(item.S3Endpoint) == "" {
+			region := strings.TrimSpace(item.S3Region)
+			if region == "" || strings.EqualFold(region, "auto") {
+				return fmt.Errorf("存储源 %q 使用 AWS S3 默认端点时必须填写具体的 Region（如 us-east-1）", id)
+			}
+		}
 		if strings.TrimSpace(item.S3AccessKeyID) == "" {
 			return fmt.Errorf("存储源 %q 启用时必须填写 Access Key ID", id)
 		}
@@ -682,7 +706,7 @@ func adminFileEntries(basePath string, names []string, cfg *config.Config) []adm
 			continue
 		}
 		relativePath := basePath + name
-		metadata, _ := service.GetImageMetadata(relativePath)
+		metadata, _ := service.FindImageMetadata(relativePath)
 		ext := strings.TrimPrefix(strings.ToUpper(filepath.Ext(name)), ".")
 		var size int64
 		var sizeHuman, modifiedAt string

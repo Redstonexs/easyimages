@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,10 +95,12 @@ var (
 
 // generateCaptchaHMACKey derives a key from config password using HKDF-SHA256
 // and caches it for the current secret.
-func generateCaptchaHMACKey() []byte {
+func generateCaptchaHMACKey(cfg *config.Config) []byte {
 	secret := ""
-	if cfg := config.Get(); cfg != nil {
+	if cfg != nil && cfg.Password != "" {
 		secret = cfg.Password
+	} else if current := config.Get(); current != nil {
+		secret = current.Password
 	}
 	if secret == "" {
 		secret = captchaHMACKey
@@ -123,10 +127,19 @@ func generateCaptchaHMACKey() []byte {
 	return key
 }
 
-// captchaTokenData data embedded in the captcha token
+// captchaTokenData holds public metadata embedded in the captcha token.
+// The expected answer is bound into the HMAC tag and never sent to the client.
 type captchaTokenData struct {
-	Answer    string `json:"a"`
+	Nonce     string `json:"n"`
 	ExpiresAt int64  `json:"e"`
+}
+
+func captchaTokenMAC(key []byte, encoded, answer string) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(encoded))
+	mac.Write([]byte{0})
+	mac.Write([]byte(answer))
+	return mac.Sum(nil)
 }
 
 // GenerateCaptcha creates a new captcha challenge based on config
@@ -139,7 +152,7 @@ func GenerateCaptcha(cfg *config.Config) CaptchaData {
 	case CaptchaTypeTurnstile:
 		if cfg.TurnstileSiteKey == "" || cfg.TurnstileSecretKey == "" {
 			// 密钥未配置，回退到内置验证码
-			return generateBuiltinCaptcha()
+			return generateBuiltinCaptcha(cfg)
 		}
 		return CaptchaData{
 			Type:    "turnstile",
@@ -148,7 +161,7 @@ func GenerateCaptcha(cfg *config.Config) CaptchaData {
 	case CaptchaTypeRecaptcha:
 		if cfg.RecaptchaSiteKey == "" || cfg.RecaptchaSecretKey == "" {
 			// 密钥未配置，回退到内置验证码
-			return generateBuiltinCaptcha()
+			return generateBuiltinCaptcha(cfg)
 		}
 		return CaptchaData{
 			Type:    "recaptcha",
@@ -157,7 +170,7 @@ func GenerateCaptcha(cfg *config.Config) CaptchaData {
 	case CaptchaTypeCap:
 		if !capConfigured(cfg) {
 			// 实例地址或密钥未配置，回退到内置验证码
-			return generateBuiltinCaptcha()
+			return generateBuiltinCaptcha(cfg)
 		}
 		widgetURL, wasmURL := capAssetURLs(cfg)
 		return CaptchaData{
@@ -168,18 +181,18 @@ func GenerateCaptcha(cfg *config.Config) CaptchaData {
 			WasmURL:     wasmURL,
 		}
 	default:
-		return generateBuiltinCaptcha()
+		return generateBuiltinCaptcha(cfg)
 	}
 }
 
 // generateBuiltinCaptcha generates a math-based captcha
-func generateBuiltinCaptcha() CaptchaData {
+func generateBuiltinCaptcha(cfg *config.Config) CaptchaData {
 	a, _ := rand.Int(rand.Reader, big.NewInt(20))
 	b, _ := rand.Int(rand.Reader, big.NewInt(20))
 	answer := int(a.Int64()) + int(b.Int64())
 	question := fmt.Sprintf("%d + %d = ?", a.Int64(), b.Int64())
 
-	token, err := signCaptchaAnswer(answer)
+	token, err := signCaptchaAnswer(cfg, answer)
 	if err != nil {
 		log.Printf("[Captcha] failed to sign answer: %v", err)
 		return CaptchaData{Type: "disabled"}
@@ -192,10 +205,15 @@ func generateBuiltinCaptcha() CaptchaData {
 	}
 }
 
-// signCaptchaAnswer signs the captcha answer with HMAC-SHA256
-func signCaptchaAnswer(answer int) (string, error) {
+// signCaptchaAnswer signs the captcha metadata and answer with HMAC-SHA256
+// without embedding the answer in the client-readable token payload.
+func signCaptchaAnswer(cfg *config.Config, answer int) (string, error) {
+	var nonce [16]byte
+	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+		return "", fmt.Errorf("generate captcha nonce: %w", err)
+	}
 	data := captchaTokenData{
-		Answer:    fmt.Sprintf("%d", answer),
+		Nonce:     hex.EncodeToString(nonce[:]),
 		ExpiresAt: time.Now().Add(captchaTokenExpiry).Unix(),
 	}
 
@@ -205,10 +223,8 @@ func signCaptchaAnswer(answer int) (string, error) {
 	}
 
 	encoded := base64.URLEncoding.EncodeToString(jsonData)
-	key := generateCaptchaHMACKey()
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(encoded))
-	sig := mac.Sum(nil)
+	key := generateCaptchaHMACKey(cfg)
+	sig := captchaTokenMAC(key, encoded, strconv.Itoa(answer))
 
 	return encoded + "." + base64.URLEncoding.EncodeToString(sig), nil
 }
@@ -222,26 +238,27 @@ func VerifyCaptcha(cfg *config.Config, captchaAnswer, captchaToken, turnstileRes
 	switch cfg.CaptchaType {
 	case CaptchaTypeTurnstile:
 		if cfg.TurnstileSecretKey == "" {
-			return verifyBuiltinCaptcha(captchaAnswer, captchaToken)
+			return verifyBuiltinCaptcha(cfg, captchaAnswer, captchaToken)
 		}
 		return verifyTurnstile(cfg.TurnstileSecretKey, turnstileResponse)
 	case CaptchaTypeRecaptcha:
 		if cfg.RecaptchaSecretKey == "" {
-			return verifyBuiltinCaptcha(captchaAnswer, captchaToken)
+			return verifyBuiltinCaptcha(cfg, captchaAnswer, captchaToken)
 		}
 		return verifyRecaptcha(cfg.RecaptchaSecretKey, recaptchaResponse)
 	case CaptchaTypeCap:
 		if !capConfigured(cfg) {
-			return verifyBuiltinCaptcha(captchaAnswer, captchaToken)
+			return verifyBuiltinCaptcha(cfg, captchaAnswer, captchaToken)
 		}
 		return verifyCap(cfg, capResponse)
 	default:
-		return verifyBuiltinCaptcha(captchaAnswer, captchaToken)
+		return verifyBuiltinCaptcha(cfg, captchaAnswer, captchaToken)
 	}
 }
 
 // verifyBuiltinCaptcha verifies the built-in math captcha
-func verifyBuiltinCaptcha(answer, token string) (bool, string) {
+func verifyBuiltinCaptcha(cfg *config.Config, answer, token string) (bool, string) {
+	answer = strings.TrimSpace(answer)
 	if answer == "" || token == "" {
 		return false, "请输入验证码答案"
 	}
@@ -259,22 +276,13 @@ func verifyBuiltinCaptcha(answer, token string) (bool, string) {
 		return false, "验证码无效"
 	}
 
-	key := generateCaptchaHMACKey()
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(encoded))
-	expectedSig := mac.Sum(nil)
-
-	if !hmac.Equal(sig, expectedSig) {
-		return false, "验证码无效"
-	}
-
 	jsonData, err := base64.URLEncoding.DecodeString(encoded)
 	if err != nil {
 		return false, "验证码无效"
 	}
 
 	var data captchaTokenData
-	if err := json.Unmarshal(jsonData, &data); err != nil {
+	if err := json.Unmarshal(jsonData, &data); err != nil || data.Nonce == "" || data.ExpiresAt <= 0 {
 		return false, "验证码无效"
 	}
 
@@ -282,7 +290,10 @@ func verifyBuiltinCaptcha(answer, token string) (bool, string) {
 		return false, "验证码已过期，请刷新页面重新获取"
 	}
 
-	if strings.TrimSpace(answer) != data.Answer {
+	key := generateCaptchaHMACKey(cfg)
+	expectedSig := captchaTokenMAC(key, encoded, answer)
+
+	if !hmac.Equal(sig, expectedSig) {
 		return false, "验证码答案错误"
 	}
 

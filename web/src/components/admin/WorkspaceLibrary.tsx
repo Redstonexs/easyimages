@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  Check,
   ChevronRight,
   Copy,
   ExternalLink,
@@ -19,10 +20,17 @@ import {
 } from 'lucide-react'
 import type { NoticeType } from '@/shared/notify'
 import { adminApi } from '@/shared/adminApi'
-import { runBatchDelete, summarizeBatchDelete } from '@/shared/batchDelete'
+import {
+  expandWorkspaceBatchDeleteOutcome,
+  planWorkspaceBatchDelete,
+  runBatchDelete,
+  summarizeBatchDelete
+} from '@/shared/batchDelete'
+import { extractImageFiles, isTextEntryTarget } from '@/shared/clipboardFiles'
 import { formatSize } from '@/shared/format'
+import { applySelectionToggle } from '@/shared/selection'
 import { fetchCached, getCached, invalidateCached, prefetchCached } from '@/shared/swrCache'
-import { useCopy } from '@/shared/useCopy'
+import { useCopyFeedback } from '@/shared/useCopyFeedback'
 import { useDelayedLoading } from '@/shared/useDelayedLoading'
 import type { WorkspaceAsset, WorkspaceFolder, WorkspaceUser } from '@/shared/workspaceApi'
 import { workspaceApi } from '@/shared/workspaceApi'
@@ -31,7 +39,7 @@ import { FadeImage } from '@/components/FadeImage'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -143,7 +151,7 @@ function readInitialViewMode(): 'list' | 'grid' {
 }
 
 export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: WorkspaceLibraryProps) {
-  const copy = useMemo(() => useCopy(onNotice), [onNotice])
+  const { copiedKey, copy } = useCopyFeedback(onNotice)
   const { confirm, dialog: confirmDialog } = useConfirmDialog()
 
   const cachedMe = getCached<WorkspaceUser>('ws:me')
@@ -166,18 +174,22 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
   const [showNewFolder, setShowNewFolder] = useState(false)
   const [folderPath, setFolderPath] = useState('')
   const [uploadFolder, setUploadFolder] = useState('')
-  const [queuedFiles, setQueuedFiles] = useState<File[]>([])
+  const [uploadStatus, setUploadStatus] = useState('')
   const uploadInputRef = useRef<HTMLInputElement>(null)
   const [images, setImages] = useState<WorkspaceAsset[]>(cachedImagesData?.items ?? [])
   const [cursor, setCursor] = useState(cachedImagesData?.next_cursor ?? '')
   const [selected, setSelected] = useState('')
+  const [selectedVariantId, setSelectedVariantId] = useState<string | undefined>()
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const lastSelectedIdRef = useRef<string | null>(null)
+  const shiftHeldRef = useRef(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [viewMode, setViewMode] = useState<'list' | 'grid'>(readInitialViewMode)
   const [loadingImages, setLoadingImages] = useState(!cachedImagesData)
   const [hasLoadedImages, setHasLoadedImages] = useState(Boolean(cachedImagesData))
   const [dragActive, setDragActive] = useState(false)
   const [action, setAction] = useState<'upload' | 'folder' | 'delete' | ''>('')
+  const [showTokenDialog, setShowTokenDialog] = useState(false)
   const [token, setToken] = useState('')
   const [tokenBusy, setTokenBusy] = useState(false)
   const [accountError, setAccountError] = useState('')
@@ -212,15 +224,29 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
     )
   }, [images, searchQuery])
 
+  const filteredIds = useMemo(() => filteredImages.map(item => item.id), [filteredImages])
   const selectedAssets = useMemo(
     () => filteredImages.filter(item => selectedIds.has(item.id)),
     [filteredImages, selectedIds]
+  )
+  const selectedTotalSize = useMemo(
+    () => selectedAssets.reduce((sum, item) => sum + (item.size_bytes || 0), 0),
+    [selectedAssets]
   )
   const deletableSelected = useMemo(
     () => selectedAssets.filter(item => canDeleteAsset(item, isAdmin)),
     [selectedAssets, isAdmin]
   )
   const allFilteredSelected = filteredImages.length > 0 && selectedAssets.length === filteredImages.length
+  const folderBreadcrumbs = useMemo(() => {
+    if (!folderFilter) return []
+    const parts = folderFilter.split('/').filter(Boolean)
+    let acc = ''
+    return parts.map(label => {
+      acc = acc ? `${acc}/${label}` : label
+      return { label, path: acc }
+    })
+  }, [folderFilter])
 
   const selectedOriginalImages = useMemo(() => {
     const seen = new Set<string>()
@@ -243,6 +269,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
     if (selectedOriginalImages.length <= 1 || selectedDetailIndex < 0) return
     const nextIdx = (selectedDetailIndex + delta + selectedOriginalImages.length) % selectedOriginalImages.length
     const next = selectedOriginalImages[nextIdx]
+    setSelectedVariantId(undefined)
     setSelected(next.image_id || next.id)
   }, [selectedOriginalImages, selectedDetailIndex])
 
@@ -272,17 +299,29 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
     const url = new URL(window.location.href)
     if (next === 'library') url.searchParams.delete('tab')
     else url.searchParams.set('tab', next)
+    if (next !== 'files') url.searchParams.delete('path')
     window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}`)
   }
 
   function changeOwner(nextOwner: string) {
     if (nextOwner === owner || action) return
+    const nextFolders = getCached<{ items: WorkspaceFolder[] }>(`ws:folders:${nextOwner}`)?.items
+    const nextImages = getCached<{ items: WorkspaceAsset[]; next_cursor: string }>(imagesCacheKey(nextOwner, null))
     setFolderFilter(null)
     setUploadFolder('')
     setFolderPath('')
+    setExpandedFolders(new Set())
     setSelected('')
+    setSelectedVariantId(undefined)
     setSelectedIds(new Set())
+    lastSelectedIdRef.current = null
     setSearchQuery('')
+    setLibraryError('')
+    setFolders(nextFolders ?? [])
+    setImages(nextImages?.items ?? [])
+    setCursor(nextImages?.next_cursor ?? '')
+    setHasLoadedImages(Boolean(nextImages))
+    setLoadingImages(!nextImages)
     setOwner(nextOwner)
   }
 
@@ -359,6 +398,11 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
       setHasLoadedImages(true)
     } catch (err) {
       if (request === imageRequestRef.current) {
+        if (!more) {
+          setImages([])
+          setCursor('')
+          setHasLoadedImages(true)
+        }
         setLibraryError(err instanceof Error ? err.message : '无法加载图片')
       }
     } finally {
@@ -410,37 +454,103 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
 
   function selectImage(asset: WorkspaceAsset) {
     const originalID = asset.image_id || asset.id
+    setSelectedVariantId(asset.image_id ? asset.id : undefined)
     setSelected(originalID)
   }
 
-  function toggleSelectedId(id: string) {
-    setSelectedIds(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
+  function toggleSelectedId(id: string, shiftKey = false) {
+    setSelectedIds(prev => applySelectionToggle(prev, filteredIds, id, lastSelectedIdRef.current, shiftKey))
+    lastSelectedIdRef.current = id
   }
 
   function toggleAllFiltered() {
-    setSelectedIds(allFilteredSelected ? new Set() : new Set(filteredImages.map(item => item.id)))
+    lastSelectedIdRef.current = null
+    setSelectedIds(allFilteredSelected ? new Set() : new Set(filteredIds))
   }
 
-  async function removeSelected() {
-    if (deletableSelected.length === 0 || action) return
-    const totalSize = deletableSelected.reduce((sum, item) => sum + (item.size_bytes || 0), 0)
+  function openNewFolderForm() {
+    if (showNewFolder) {
+      setShowNewFolder(false)
+      setFolderPath('')
+      return
+    }
+    const canPrefill = Boolean(
+      folderFilter && !folders.some(folder => folder.path === folderFilter && folder.browse_only)
+    )
+    setFolderPath(canPrefill ? `${folderFilter}/` : '')
+    setShowNewFolder(true)
+  }
+
+  async function removeOne(item: WorkspaceAsset) {
+    if (action || loadingImages || !canDeleteAsset(item, isAdmin)) return
     const ok = await confirm({
-      title: `批量删除 ${deletableSelected.length} 张图片？`,
-      description: `总计 ${formatSize(totalSize)}，删除原图会同时清理关联版本与副本，此操作不可恢复。`,
-      confirmLabel: '确认批量删除'
+      title: item.legacy
+        ? '永久删除旧图？'
+        : item.image_id
+          ? '删除预生成版本？'
+          : '永久删除原图及所有版本？',
+      description: item.legacy
+        ? `确认永久删除「${item.filename}」？关联缩略图与 WebP 副本也将同步清理，此操作不可恢复。`
+        : item.image_id
+          ? `确认删除版本「${item.filename}」？此操作不可恢复。`
+          : `确认删除原图「${item.filename}」？它的全部预生成版本也会一并删除，此操作不可恢复。`,
+      confirmLabel: '确认删除',
+      destructive: true
     })
     if (!ok) return
 
     setAction('delete')
     try {
-      const byId = new Map(deletableSelected.map(item => [item.id, item]))
-      const outcome = await runBatchDelete(
-        deletableSelected.map(item => item.id),
+      if (item.legacy) {
+        const result = await adminApi.deleteFile(item.legacy_path!)
+        if (result.code !== 200) throw new Error(result.msg || '删除失败')
+        invalidateCached('admin:filer:')
+        invalidateCached('admin:history:')
+        invalidateCached('admin:chart')
+        invalidateCached('admin:overview')
+      } else if (item.image_id) {
+        await workspaceApi.deleteVariant(item.image_id, item.id)
+      } else {
+        await workspaceApi.deleteImage(item.id)
+      }
+
+      const removedIds = new Set([item.id])
+      if (!item.legacy && !item.image_id) {
+        for (const candidate of images) {
+          if (!candidate.legacy && candidate.image_id === item.id) removedIds.add(candidate.id)
+        }
+      }
+      invalidateCached(`ws:images:${owner}:`)
+      invalidateCached(`ws:folders:${owner}`)
+      invalidateCached('ws:me')
+      setImages(prev => prev.filter(asset => !removedIds.has(asset.id)))
+      setSelectedIds(prev => new Set([...prev].filter(id => !removedIds.has(id))))
+      void Promise.all([loadImages(owner, folderFilter, false, true), loadAccounts(true)])
+      onNotice('已删除', 'success')
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : '删除失败', 'danger')
+    } finally {
+      setAction('')
+    }
+  }
+
+  async function removeSelected() {
+    if (deletableSelected.length === 0 || action || loadingImages) return
+    const totalSize = deletableSelected.reduce((sum, item) => sum + (item.size_bytes || 0), 0)
+    const ok = await confirm({
+      title: `批量删除 ${deletableSelected.length} 张图片？`,
+      description: `总计 ${formatSize(totalSize)}，删除原图会同时清理关联版本与副本，此操作不可恢复。`,
+      confirmLabel: '确认批量删除',
+      destructive: true
+    })
+    if (!ok) return
+
+    setAction('delete')
+    try {
+      const { directTargets, cascadedByOriginal } = planWorkspaceBatchDelete(deletableSelected)
+      const byId = new Map(directTargets.map(item => [item.id, item]))
+      const rawOutcome = await runBatchDelete(
+        directTargets.map(item => item.id),
         async id => {
           const item = byId.get(id)!
           if (item.legacy) {
@@ -455,19 +565,31 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
           return { code: 200, msg: '删除成功' }
         }
       )
+      const outcome = expandWorkspaceBatchDeleteOutcome(rawOutcome, cascadedByOriginal)
       const deletedSet = new Set(outcome.succeeded)
       if (deletedSet.size > 0) {
+        const deletedOriginals = new Set(
+          directTargets
+            .filter(item => !item.legacy && !item.image_id && deletedSet.has(item.id))
+            .map(item => item.id)
+        )
+        const removedIds = new Set(deletedSet)
+        for (const item of images) {
+          if (!item.legacy && item.image_id && deletedOriginals.has(item.image_id)) {
+            removedIds.add(item.id)
+          }
+        }
         invalidateCached(`ws:images:${owner}:`)
         invalidateCached(`ws:folders:${owner}`)
         invalidateCached('ws:me')
-        if (deletableSelected.some(item => item.legacy && deletedSet.has(item.id))) {
+        if (directTargets.some(item => item.legacy && deletedSet.has(item.id))) {
           invalidateCached('admin:filer:')
           invalidateCached('admin:history:')
           invalidateCached('admin:chart')
           invalidateCached('admin:overview')
         }
-        setImages(prev => prev.filter(item => !deletedSet.has(item.id)))
-        setSelectedIds(prev => new Set([...prev].filter(id => !deletedSet.has(id))))
+        setImages(prev => prev.filter(item => !removedIds.has(item.id)))
+        setSelectedIds(prev => new Set([...prev].filter(id => !removedIds.has(id))))
         void Promise.all([loadImages(owner, folderFilter, false, true), loadAccounts(true)])
       }
       const summary = summarizeBatchDelete(outcome)
@@ -496,13 +618,15 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
     }
   }
 
-  async function uploadFiles(files: File[]) {
+  const uploadFiles = useCallback(async (files: File[]) => {
     if (!files.length || action) return
     const destination = uploadFolder
     setAction('upload')
     let completed = 0
     try {
-      for (const file of files) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i]
+        setUploadStatus(`正在上传 (${i + 1}/${files.length})：${file.name}`)
         try {
           if (file.size > maxUploadSize) throw new Error(`单文件最大 ${formatSize(maxUploadSize)}`)
           await workspaceApi.upload(owner, destination, file)
@@ -513,8 +637,8 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
       }
       if (completed > 0) {
         if (uploadInputRef.current) uploadInputRef.current.value = ''
-        setQueuedFiles([])
         setSelected('')
+        setSelectedVariantId(undefined)
         invalidateCached(`ws:images:${owner}:`)
         invalidateCached(`ws:folders:${owner}`)
         invalidateCached('ws:me')
@@ -527,18 +651,23 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
         onNotice(`已上传 ${completed} 张原图`, 'success')
       }
     } finally {
+      setUploadStatus('')
       setAction('')
     }
-  }
+  }, [action, folderFilter, loadAccounts, loadImages, maxUploadSize, onNotice, owner, uploadFolder])
 
-  async function upload(event: React.FormEvent) {
-    event.preventDefault()
-    if (!queuedFiles.length) {
-      uploadInputRef.current?.click()
-      return
+  useEffect(() => {
+    if (section !== 'library' || selected || showTokenDialog || action) return
+    const onPaste = (event: ClipboardEvent) => {
+      if (isTextEntryTarget(event.target)) return
+      const files = extractImageFiles(event.clipboardData?.items)
+      if (files.length === 0) return
+      event.preventDefault()
+      void uploadFiles(files)
     }
-    await uploadFiles(queuedFiles)
-  }
+    document.addEventListener('paste', onPaste)
+    return () => document.removeEventListener('paste', onPaste)
+  }, [section, selected, showTokenDialog, action, uploadFiles])
 
   async function changeToken(revoke: boolean) {
     if (me?.has_token) {
@@ -547,7 +676,8 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
         description: revoke
           ? '撤销后使用该令牌的外部脚本将立即失去访问权限。'
           : '重新生成将使当前 API 令牌立即失效，且新令牌只显示一次。',
-        confirmLabel: revoke ? '确认撤销' : '重新生成'
+        confirmLabel: revoke ? '确认撤销' : '重新生成',
+        destructive: revoke
       })
       if (!ok) return
     }
@@ -594,19 +724,22 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                   e.stopPropagation()
                   toggleFolderExpand(node.path)
                 }}
-                className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
+                className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
               >
                 <ChevronRight
                   className={`size-3.5 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
                 />
               </button>
             ) : (
-              <span className="size-5 shrink-0" aria-hidden="true" />
+              <span className="size-6 shrink-0" aria-hidden="true" />
             )}
             <button
               type="button"
-              onClick={() => selectFolder(node.path)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left font-mono cursor-pointer"
+              onClick={() => {
+                if (active && hasChildren) toggleFolderExpand(node.path)
+                else selectFolder(node.path)
+              }}
+              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left font-mono cursor-pointer"
             >
               {active || expanded ? (
                 <FolderOpen className="size-3.5 shrink-0 text-foreground/80" />
@@ -720,14 +853,26 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                   </div>
                 )}
 
-                <div className="flex flex-col gap-1.5 sm:min-w-56 sm:items-end">
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="text-muted-foreground">存储用量</span>
-                    <span className="font-mono font-medium tabular-nums">
-                      {formatSize(activeAccount.used_bytes)} / {hasLimit ? formatSize(activeAccount.quota_bytes) : '不限'}
-                    </span>
+                <div className="flex flex-wrap items-center gap-3 sm:justify-end">
+                  <div className="flex flex-col gap-1.5 sm:min-w-48 sm:items-end">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-muted-foreground">存储用量</span>
+                      <span className="font-mono font-medium tabular-nums">
+                        {formatSize(activeAccount.used_bytes)} / {hasLimit ? formatSize(activeAccount.quota_bytes) : '不限'}
+                      </span>
+                    </div>
+                    {hasLimit && <Progress value={usagePercent} className="h-1.5 w-full sm:w-48" />}
                   </div>
-                  {hasLimit && <Progress value={usagePercent} className="h-1.5 w-full sm:w-56" />}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setShowTokenDialog(true)}
+                  >
+                    <KeyRound className="size-3.5" />
+                    API 令牌
+                    {me.has_token && <span className="size-1.5 rounded-full bg-foreground" aria-hidden="true" />}
+                  </Button>
                 </div>
               </CardContent>
             </Card>
@@ -741,7 +886,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                   type="button"
                   variant={showNewFolder ? 'secondary' : 'ghost'}
                   size="xs"
-                  onClick={() => setShowNewFolder(prev => !prev)}
+                  onClick={openNewFolderForm}
                   className="h-6 px-2 text-xs"
                 >
                   <FolderPlus className="size-3.5" />
@@ -822,7 +967,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
               <Card className="relative overflow-hidden">
                 {loadingImages && <div className="loading-bar absolute inset-x-0 top-0" aria-hidden="true" />}
                 <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     {filteredImages.length > 0 && (
                       <Checkbox
                         checked={allFilteredSelected}
@@ -830,9 +975,42 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                         onCheckedChange={toggleAllFiltered}
                       />
                     )}
-                    <CardTitle className="text-base">
-                      {folderFilter === null ? '全部图片' : folderFilter || '根目录'}
-                    </CardTitle>
+                    {folderBreadcrumbs.length > 0 ? (
+                      <nav className="flex min-w-0 flex-wrap items-center gap-1 text-sm" aria-label="目录面包屑">
+                        <button
+                          type="button"
+                          onClick={() => selectFolder(null)}
+                          className="rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+                        >
+                          全部图片
+                        </button>
+                        {folderBreadcrumbs.map((crumb, index) => {
+                          const isLast = index === folderBreadcrumbs.length - 1
+                          return (
+                            <span key={crumb.path} className="inline-flex items-center gap-1 min-w-0">
+                              <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                              {isLast ? (
+                                <span className="truncate font-mono text-sm font-semibold text-foreground">
+                                  {crumb.label}
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => selectFolder(crumb.path)}
+                                  className="truncate rounded px-1 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+                                >
+                                  {crumb.label}
+                                </button>
+                              )}
+                            </span>
+                          )
+                        })}
+                      </nav>
+                    ) : (
+                      <CardTitle className="text-base">
+                        {folderFilter === null ? '全部图片' : '根目录'}
+                      </CardTitle>
+                    )}
                     {hasLoadedImages && (
                       <Badge variant="outline" className="font-mono text-[11px] font-normal tabular-nums">
                         {searchQuery.trim() ? `${filteredImages.length} / ${images.length}` : `${images.length}`} 张
@@ -897,8 +1075,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                 </CardHeader>
 
                 <CardContent className="space-y-4">
-                  <form
-                    onSubmit={upload}
+                  <div
                     onDragOver={event => {
                       event.preventDefault()
                       if (!action) setDragActive(true)
@@ -928,7 +1105,8 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                       className="sr-only"
                       onChange={e => {
                         const list = e.target.files ? Array.from(e.target.files) : []
-                        setQueuedFiles(list)
+                        e.target.value = ''
+                        if (list.length > 0) void uploadFiles(list)
                       }}
                     />
 
@@ -954,71 +1132,39 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                       type="button"
                       disabled={Boolean(action)}
                       onClick={() => uploadInputRef.current?.click()}
-                      className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border bg-background/80 px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground cursor-pointer"
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border bg-background/80 px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-60 cursor-pointer"
                     >
-                      <ImagePlus className="size-3.5 shrink-0" />
+                      {action === 'upload' ? (
+                        <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" />
+                      ) : (
+                        <ImagePlus className="size-3.5 shrink-0" />
+                      )}
                       <span className="truncate">
-                        {dragActive
-                          ? '松开即可上传到当前目录'
-                          : queuedFiles.length > 0
-                            ? `已选 ${queuedFiles.length} 张：${queuedFiles.map(f => f.name).join('、')}`
-                            : '点击选择原图，或直接拖入此处上传'}
+                        {action === 'upload'
+                          ? (uploadStatus || '正在上传...')
+                          : dragActive
+                            ? '松开即可上传到所选目录'
+                            : '点击选择原图即刻上传，或拖入文件 / Ctrl+V 粘贴截图'}
                       </span>
                     </button>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {queuedFiles.length > 0 && !action && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label="清空已选文件"
-                          onClick={() => {
-                            setQueuedFiles([])
-                            if (uploadInputRef.current) uploadInputRef.current.value = ''
-                          }}
-                        >
-                          <X className="size-3.5" />
-                        </Button>
-                      )}
-                      <Button type="submit" size="sm" disabled={Boolean(action)}>
-                        {action === 'upload' ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-                        {action === 'upload' ? '上传中...' : '上传原图'}
-                      </Button>
-                    </div>
-                  </form>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={Boolean(action)}
+                      onClick={() => uploadInputRef.current?.click()}
+                      className="shrink-0"
+                    >
+                      {action === 'upload' ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+                      {action === 'upload' ? '上传中...' : '选择并上传'}
+                    </Button>
+                  </div>
 
                   {libraryError && (
-                    <Alert variant="emphasis">
+                    <Alert variant="destructive">
                       <AlertCircle className="size-4" />
                       <AlertDescription>{libraryError}</AlertDescription>
                     </Alert>
-                  )}
-
-                  {selectedAssets.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
-                      <span className="font-medium tabular-nums">
-                        已选 {selectedAssets.length} 张 · {formatSize(selectedAssets.reduce((sum, item) => sum + (item.size_bytes || 0), 0))}
-                      </span>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => void copy(selectedAssets.map(item => item.url).join('\n'), `已复制 ${selectedAssets.length} 条链接`)}
-                      >
-                        <Copy className="size-3" />
-                        复制链接
-                      </Button>
-                      {deletableSelected.length > 0 && (
-                        <Button type="button" size="xs" disabled={Boolean(action)} onClick={() => void removeSelected()}>
-                          <Trash2 className="size-3" />
-                          批量删除{deletableSelected.length < selectedAssets.length ? ` (${deletableSelected.length})` : ''}
-                        </Button>
-                      )}
-                      <Button type="button" size="xs" variant="ghost" onClick={() => setSelectedIds(new Set())}>
-                        取消选择
-                      </Button>
-                    </div>
                   )}
 
                   {filteredImages.length === 0 ? (
@@ -1027,13 +1173,15 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                         ? '正在加载图片...'
                         : images.length > 0
                           ? '没有匹配当前筛选词的图片'
-                          : '此目录还没有图片，可拖拽或点击上方上传'}
+                          : '此目录还没有图片，可拖拽、粘贴或点击上方上传'}
                     </p>
                   ) : viewMode === 'grid' ? (
                     <div className={`grid grid-cols-2 gap-3 transition-opacity duration-150 sm:grid-cols-3 ${loadingImages ? 'opacity-65' : 'opacity-100'}`}>
                       {filteredImages.map(image => {
                         const webpURL = image.webp_url
                         const isChecked = selectedIds.has(image.id)
+                        const isSelecting = selectedIds.size > 0
+                        const deletable = canDeleteAsset(image, isAdmin)
                         return (
                           <article
                             key={image.id}
@@ -1041,25 +1189,33 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                               isChecked ? 'ring-2 ring-foreground' : 'hover:-translate-y-0.5 hover:border-foreground/25 hover:shadow-sm'
                             }`}
                           >
-                            <div
-                              className="checker-well relative aspect-[4/3] w-full overflow-hidden border-b"
-                            >
+                            <div className="checker-well relative aspect-[4/3] w-full overflow-hidden border-b">
                               <div
-                                className={`absolute top-2 right-2 z-10 rounded-md bg-background/90 p-1 shadow-xs backdrop-blur-xs transition-opacity ${
-                                  isChecked ? 'opacity-100' : 'opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100'
-                                }`}
+                                className="absolute top-2 left-2 z-10 rounded-md bg-background/90 p-1 shadow-xs backdrop-blur-xs"
                                 onClick={event => event.stopPropagation()}
                               >
                                 <Checkbox
                                   checked={isChecked}
                                   aria-label={`选择 ${image.filename}`}
-                                  onCheckedChange={() => toggleSelectedId(image.id)}
+                                  onPointerDown={event => { shiftHeldRef.current = event.shiftKey }}
+                                  onCheckedChange={() => {
+                                    const shift = shiftHeldRef.current
+                                    shiftHeldRef.current = false
+                                    toggleSelectedId(image.id, shift)
+                                  }}
                                 />
                               </div>
                               <button
                                 type="button"
-                                onClick={() => selectImage(image)}
-                                aria-label={`查看 ${image.filename} 详情`}
+                                onClick={event => {
+                                  if (isSelecting || event.shiftKey) {
+                                    toggleSelectedId(image.id, event.shiftKey)
+                                    return
+                                  }
+                                  selectImage(image)
+                                }}
+                                aria-label={isSelecting ? `切换选择 ${image.filename}` : `查看 ${image.filename} 详情`}
+                                title={isSelecting ? '点击勾选（支持 Shift 连选），点击文件名查看详情' : `查看 ${image.filename} 详情`}
                                 className="block h-full w-full cursor-pointer"
                               >
                                 <FadeImage
@@ -1071,7 +1227,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                               </button>
                               <Badge
                                 variant="secondary"
-                                className="pointer-events-none absolute top-2 left-2 bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs"
+                                className="pointer-events-none absolute top-2 right-2 bg-background/85 px-1.5 py-0 text-[10px] backdrop-blur-xs"
                               >
                                 {image.legacy ? '旧图' : image.image_id ? '变体' : '原图'}
                               </Badge>
@@ -1090,23 +1246,45 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                                   {image.folder || '根目录'} · {formatSize(image.size_bytes)}
                                 </p>
                               </div>
-                              <div className="flex flex-wrap items-center gap-1 border-t pt-2">
-                                {webpURL !== image.url && (
-                                  <Button type="button" size="xs" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => void copy(image.url)}>
-                                    <Copy className="size-3" />
-                                    链接
-                                  </Button>
-                                )}
-                                {webpURL && (
+                              <div className="flex items-center justify-between gap-1 border-t pt-2">
+                                <div className="flex flex-wrap items-center gap-0.5">
+                                  {webpURL !== image.url && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost"
+                                      className="h-6 px-1.5 text-[11px]"
+                                      onClick={() => void copy(image.url, `url-${image.id}`)}
+                                    >
+                                      {copiedKey === `url-${image.id}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                                      {copiedKey === `url-${image.id}` ? '已复制' : '链接'}
+                                    </Button>
+                                  )}
+                                  {webpURL && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost"
+                                      className="h-6 px-1.5 text-[11px]"
+                                      onClick={() => void copy(new URL(webpURL, window.location.href).href, `webp-${image.id}`, '已复制 WebP 链接')}
+                                    >
+                                      {copiedKey === `webp-${image.id}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                                      {copiedKey === `webp-${image.id}` ? '已复制' : 'WebP'}
+                                    </Button>
+                                  )}
+                                </div>
+                                {deletable && (
                                   <Button
                                     type="button"
-                                    size="xs"
-                                    variant="ghost"
-                                    className="h-6 px-2 text-[11px]"
-                                    onClick={() => void copy(new URL(webpURL, window.location.href).href, '已复制 WebP 链接')}
+                                    size="icon-xs"
+                                    variant="destructive-ghost"
+                                    className="size-6 shrink-0"
+                                    disabled={Boolean(action) || loadingImages}
+                                    aria-label={`删除 ${image.filename}`}
+                                    title="删除"
+                                    onClick={() => void removeOne(image)}
                                   >
-                                    <Copy className="size-3" />
-                                    WebP
+                                    <Trash2 className="size-3.5" />
                                   </Button>
                                 )}
                               </div>
@@ -1120,6 +1298,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                       {filteredImages.map(image => {
                         const webpURL = image.webp_url
                         const isChecked = selectedIds.has(image.id)
+                        const deletable = canDeleteAsset(image, isAdmin)
                         return (
                           <li
                             key={image.id}
@@ -1131,7 +1310,12 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                               <Checkbox
                                 checked={isChecked}
                                 aria-label={`选择 ${image.filename}`}
-                                onCheckedChange={() => toggleSelectedId(image.id)}
+                                onPointerDown={event => { shiftHeldRef.current = event.shiftKey }}
+                                onCheckedChange={() => {
+                                  const shift = shiftHeldRef.current
+                                  shiftHeldRef.current = false
+                                  toggleSelectedId(image.id, shift)
+                                }}
                               />
                               <button
                                 type="button"
@@ -1164,17 +1348,40 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
                                 </div>
                               </div>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1">
                               {webpURL !== image.url && (
-                                <Button type="button" size="xs" variant="outline" onClick={() => void copy(image.url)}>
-                                  <Copy className="size-3" />
-                                  复制链接
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => void copy(image.url, `url-${image.id}`)}
+                                >
+                                  {copiedKey === `url-${image.id}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                                  {copiedKey === `url-${image.id}` ? '已复制' : '复制链接'}
                                 </Button>
                               )}
                               {webpURL && (
-                                <Button type="button" size="xs" variant="outline" onClick={() => void copy(new URL(webpURL, window.location.href).href, '已复制 WebP 链接')}>
-                                  <Copy className="size-3" />
-                                  复制 WebP
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => void copy(new URL(webpURL, window.location.href).href, `webp-${image.id}`, '已复制 WebP 链接')}
+                                >
+                                  {copiedKey === `webp-${image.id}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                                  {copiedKey === `webp-${image.id}` ? '已复制' : '复制 WebP'}
+                                </Button>
+                              )}
+                              {deletable && (
+                                <Button
+                                  type="button"
+                                  size="icon-xs"
+                                  variant="destructive-ghost"
+                                  disabled={Boolean(action) || loadingImages}
+                                  aria-label={`删除 ${image.filename}`}
+                                  title="删除"
+                                  onClick={() => void removeOne(image)}
+                                >
+                                  <Trash2 className="size-3.5" />
                                 </Button>
                               )}
                             </div>
@@ -1203,54 +1410,133 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
             </div>
           </div>
 
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <KeyRound className="size-4" />
-                API 访问令牌
-              </CardTitle>
-              <CardDescription>Bearer 令牌拥有当前账号权限，生成后仅显示一次。</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
+          {selectedAssets.length > 0 && (
+            <div className="sticky bottom-4 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-foreground/25 bg-card/95 px-4 py-3 text-xs shadow-lg backdrop-blur-md">
+              <span className="font-medium tabular-nums">
+                已选 {selectedAssets.length} 张 · {formatSize(selectedTotalSize)}
+              </span>
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" variant="outline" size="sm" disabled={tokenBusy} onClick={() => void changeToken(false)}>
-                  {me.has_token ? '重新生成令牌' : '生成令牌'}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void copy(selectedAssets.map(item => item.url).join('\n'), 'batch-url', `已复制 ${selectedAssets.length} 条链接`)}
+                >
+                  {copiedKey === 'batch-url' ? <Check className="size-3" /> : <Copy className="size-3" />}
+                  {copiedKey === 'batch-url' ? '已复制' : '复制链接'}
                 </Button>
-                {me.has_token && (
-                  <Button type="button" variant="ghost" size="sm" disabled={tokenBusy} onClick={() => void changeToken(true)}>
-                    撤销令牌
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    void copy(
+                      selectedAssets.map(item => `![${item.filename}](${item.url})`).join('\n'),
+                      'batch-md',
+                      `已复制 ${selectedAssets.length} 条 Markdown`
+                    )
+                  }
+                >
+                  {copiedKey === 'batch-md' ? <Check className="size-3" /> : <Copy className="size-3" />}
+                  {copiedKey === 'batch-md' ? '已复制' : 'Markdown'}
+                </Button>
+                {deletableSelected.length > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="destructive"
+                    disabled={Boolean(action) || loadingImages}
+                    onClick={() => void removeSelected()}
+                  >
+                    {action === 'delete' ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
+                    {action === 'delete'
+                      ? '删除中...'
+                      : `批量删除${deletableSelected.length < selectedAssets.length ? ` (${deletableSelected.length})` : ''}`}
                   </Button>
                 )}
-                <Button variant="link" size="sm" asChild>
-                  <a href={workspaceApi.openapiURL} target="_blank" rel="noopener noreferrer">
-                    OpenAPI 规范
-                    <ExternalLink className="size-3.5" />
-                  </a>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    lastSelectedIdRef.current = null
+                    setSelectedIds(new Set())
+                  }}
+                >
+                  取消选择
                 </Button>
               </div>
-
-              {token && (
-                <div className="flex items-center gap-2">
-                  <Input
-                    value={token}
-                    readOnly
-                    aria-label="新 API 令牌"
-                    className="font-mono text-xs bg-muted/40"
-                    onFocus={e => e.currentTarget.select()}
-                  />
-                  <Button type="button" size="sm" onClick={() => void copy(token, '已复制令牌')}>
-                    <Copy className="size-3.5" />
-                    复制令牌
-                  </Button>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+            </div>
+          )}
         </>
       )}
 
+      {/* API Access Token Dialog */}
+      <Dialog open={showTokenDialog} onOpenChange={setShowTokenDialog}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="size-4" />
+              API 访问令牌
+            </DialogTitle>
+            <DialogDescription>
+              Bearer 令牌拥有当前账号的图片库操作权限，新生成的令牌仅显示一次。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" size="sm" disabled={tokenBusy} onClick={() => void changeToken(false)}>
+                {tokenBusy && <Loader2 className="size-3.5 animate-spin" />}
+                {me.has_token ? '重新生成令牌' : '生成令牌'}
+              </Button>
+              {me.has_token && (
+                <Button
+                  type="button"
+                  variant="destructive-ghost"
+                  size="sm"
+                  disabled={tokenBusy}
+                  onClick={() => void changeToken(true)}
+                >
+                  撤销令牌
+                </Button>
+              )}
+              <Button variant="link" size="sm" asChild>
+                <a href={workspaceApi.openapiURL} target="_blank" rel="noopener noreferrer">
+                  OpenAPI 规范
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </Button>
+            </div>
+
+            {token && (
+              <div className="flex items-center gap-2">
+                <Input
+                  value={token}
+                  readOnly
+                  aria-label="新 API 令牌"
+                  className="font-mono text-xs bg-muted/40"
+                  onFocus={e => e.currentTarget.select()}
+                />
+                <Button type="button" size="sm" onClick={() => void copy(token, 'api-token', '已复制令牌')}>
+                  {copiedKey === 'api-token' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  {copiedKey === 'api-token' ? '已复制' : '复制'}
+                </Button>
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
       {/* On-screen Image Inspector Dialog */}
-      <Dialog open={Boolean(selected)} onOpenChange={open => { if (!open) setSelected('') }}>
+      <Dialog
+        open={Boolean(selected)}
+        onOpenChange={open => {
+          if (!open) {
+            setSelected('')
+            setSelectedVariantId(undefined)
+          }
+        }}
+      >
         <DialogContent className="sm:max-w-4xl max-h-[90vh] overflow-y-auto p-5">
           <DialogHeader className="sr-only">
             <DialogTitle>图片详情</DialogTitle>
@@ -1258,8 +1544,8 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
           </DialogHeader>
           {selected && (
             <WorkspaceImageDetail
-              key={selected}
               id={selected}
+              highlightVariantId={selectedVariantId}
               folders={folders}
               embedded
               isAdmin={isAdmin}
@@ -1273,6 +1559,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
               onNotice={onNotice}
               onRemoved={() => {
                 setSelected('')
+                setSelectedVariantId(undefined)
                 invalidateCached(`ws:images:${owner}:`)
                 invalidateCached(`ws:folders:${owner}`)
                 invalidateCached('ws:me')

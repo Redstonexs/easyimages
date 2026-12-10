@@ -8,6 +8,7 @@ import {
   validateStorageSources
 } from '@/shared/storageSources'
 import { useConfirmDialog } from '@/components/ConfirmDialog'
+import { PasswordInput } from '@/components/PasswordInput'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -70,7 +71,8 @@ export default function StorageSourcesEditor({
     const ok = await confirm({
       title: `删除存储源「${source.name || source.id}」？`,
       description: '已上传到该存储源的历史图片记录仍会保留，但无法继续向其上传新文件。',
-      confirmLabel: '确认删除'
+      confirmLabel: '确认删除',
+      destructive: true
     })
     if (!ok) return
     commit(sources.filter((_, idx) => idx !== index))
@@ -104,7 +106,7 @@ export default function StorageSourcesEditor({
       </div>
 
       {validationMessages.length > 0 && (
-        <Alert variant="muted">
+        <Alert variant="destructive">
           <AlertCircle className="size-4" />
           <AlertTitle>存储源配置需要调整</AlertTitle>
           <AlertDescription>
@@ -164,7 +166,7 @@ export default function StorageSourcesEditor({
                   {!isLocal && (
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="destructive-ghost"
                       size="icon-sm"
                       className="size-7"
                       title="删除存储源"
@@ -213,7 +215,7 @@ export default function StorageSourcesEditor({
                           <Label>Endpoint</Label>
                           <Input
                             value={source.s3_endpoint}
-                            placeholder="https://s3.example.com"
+                            placeholder="留空使用 AWS S3，或填 https://..."
                             onChange={e => updateSource(index, { s3_endpoint: e.target.value })}
                           />
                         </div>
@@ -221,7 +223,7 @@ export default function StorageSourcesEditor({
                           <Label>Region</Label>
                           <Input
                             value={source.s3_region}
-                            placeholder="auto"
+                            placeholder={source.s3_endpoint ? '留空默认 auto（适用于 R2/MinIO）' : '必填，如 us-east-1'}
                             onChange={e => updateSource(index, { s3_region: e.target.value })}
                           />
                         </div>
@@ -251,8 +253,7 @@ export default function StorageSourcesEditor({
                         </div>
                         <div className="space-y-1.5">
                           <Label>Access Key Secret</Label>
-                          <Input
-                            type="password"
+                          <PasswordInput
                             autoComplete="new-password"
                             value={source.s3_access_key_secret || ''}
                             placeholder={source.s3_secret_set ? '已设置，留空保留原密钥' : '请输入访问密钥'}

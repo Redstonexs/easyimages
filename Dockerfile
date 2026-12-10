@@ -1,4 +1,4 @@
-FROM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend
+FROM --platform=$BUILDPLATFORM node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend
 
 RUN apk upgrade --no-cache
 
@@ -14,9 +14,11 @@ COPY vite.config.ts tsconfig.json ./
 COPY web ./web
 RUN npm run build
 
-FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
-ARG VERSION=3.0.0
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=dev
 
 ENV GOTOOLCHAIN=local
 
@@ -38,8 +40,8 @@ COPY --from=frontend /build/public/dist ./public/dist
 # 删除可能存在的默认配置文件（避免干扰迁移检测）
 RUN rm -f config/config.json config/config.guest.json config/api_key.json config/install.lock
 
-# 编译（通过ldflags注入版本号）
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags="-s -w -X easyimage/config.Version=${VERSION}" -o easyimage .
+# 编译（原生交叉编译并通过 ldflags 注入版本号）
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X easyimage/config.Version=${VERSION}" -o easyimage .
 
 # 最终镜像
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf

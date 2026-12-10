@@ -36,10 +36,17 @@ type S3Store struct {
 var s3StoreCache sync.Map // map[config.StorageSourceConfig]*S3Store
 
 func NewS3Store(ctx context.Context, source config.StorageSourceConfig) (*S3Store, error) {
+	source.S3Bucket = strings.TrimSpace(source.S3Bucket)
+	source.S3Endpoint = strings.TrimSpace(source.S3Endpoint)
+	source.S3Region = strings.TrimSpace(source.S3Region)
 	if source.S3Bucket == "" {
 		return nil, fmt.Errorf("s3 bucket is required")
 	}
-	if source.S3Region == "" {
+	if source.S3Endpoint == "" {
+		if source.S3Region == "" || strings.EqualFold(source.S3Region, "auto") {
+			return nil, fmt.Errorf("s3 region is required when using AWS default endpoint (cannot be empty or %q)", "auto")
+		}
+	} else if source.S3Region == "" {
 		source.S3Region = "auto"
 	}
 	if cached, ok := s3StoreCache.Load(source); ok {
@@ -85,15 +92,32 @@ func ObjectKey(source config.StorageSourceConfig, relativePath string) (string, 
 }
 
 func PublicURL(source config.StorageSourceConfig, key string) string {
-	base := strings.TrimRight(source.PublicBaseURL, "/")
+	base := strings.TrimRight(strings.TrimSpace(source.PublicBaseURL), "/")
+	bucket := strings.TrimSpace(source.S3Bucket)
 	if base == "" {
-		base = strings.TrimRight(source.S3Endpoint, "/")
-		if base != "" && source.S3Bucket != "" {
+		base = strings.TrimRight(strings.TrimSpace(source.S3Endpoint), "/")
+		if base != "" && bucket != "" {
 			if source.S3ForcePathStyle {
-				base += "/" + source.S3Bucket
+				base += "/" + bucket
 			} else {
-				base = strings.Replace(base, "://", "://"+source.S3Bucket+".", 1)
+				base = strings.Replace(base, "://", "://"+bucket+".", 1)
 			}
+		}
+	}
+	if base == "" && bucket != "" {
+		region := strings.TrimSpace(source.S3Region)
+		host := "s3.amazonaws.com"
+		if region != "" && !strings.EqualFold(region, "auto") {
+			domain := "amazonaws.com"
+			if strings.HasPrefix(strings.ToLower(region), "cn-") {
+				domain = "amazonaws.com.cn"
+			}
+			host = "s3." + region + "." + domain
+		}
+		if source.S3ForcePathStyle {
+			base = "https://" + host + "/" + bucket
+		} else {
+			base = "https://" + bucket + "." + host
 		}
 	}
 	if base == "" {

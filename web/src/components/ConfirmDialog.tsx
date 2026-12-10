@@ -10,11 +10,14 @@ import {
   AlertDialogTitle
 } from '@/components/ui/alert-dialog'
 
+import { buttonVariants } from '@/components/ui/button'
+
 export interface ConfirmOptions {
   title: string
   description: string
   confirmLabel?: string
   cancelLabel?: string
+  destructive?: boolean
 }
 
 export function ConfirmDialog({
@@ -23,6 +26,7 @@ export function ConfirmDialog({
   description,
   confirmLabel = '确认',
   cancelLabel = '取消',
+  destructive = false,
   onOpenChange,
   onConfirm
 }: {
@@ -31,6 +35,7 @@ export function ConfirmDialog({
   description: string
   confirmLabel?: string
   cancelLabel?: string
+  destructive?: boolean
   onOpenChange: (open: boolean) => void
   onConfirm: () => void
 }) {
@@ -43,7 +48,12 @@ export function ConfirmDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{cancelLabel}</AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm}>{confirmLabel}</AlertDialogAction>
+          <AlertDialogAction
+            className={destructive ? buttonVariants({ variant: 'destructive' }) : undefined}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -77,6 +87,7 @@ export function useConfirmDialog() {
       description={options.description}
       confirmLabel={options.confirmLabel}
       cancelLabel={options.cancelLabel}
+      destructive={options.destructive}
       onOpenChange={nextOpen => {
         if (!nextOpen) settle(false)
       }}

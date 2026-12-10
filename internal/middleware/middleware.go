@@ -58,13 +58,10 @@ func (hc *hotlinkCache) matches(host, raw string) bool {
 // HotlinkProtection 返回防盗链中间件。
 // 规则：无 Referer 放行；站点自身域名放行；白名单域名放行（含子域名匹配）；其余返回 403。
 func HotlinkProtection(cfg *config.Config) gin.HandlerFunc {
-	siteHost := ""
-	if u, err := url.Parse(cfg.Domain); err == nil {
-		siteHost = strings.ToLower(u.Hostname())
-	}
 	var allowed hotlinkCache
 
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		if cfg.HotlinkProtect == 0 {
 			c.Next()
 			return
@@ -85,6 +82,10 @@ func HotlinkProtection(cfg *config.Config) gin.HandlerFunc {
 		}
 		host := strings.ToLower(u.Hostname())
 
+		siteHost := ""
+		if siteURL, err := url.Parse(cfg.Domain); err == nil {
+			siteHost = strings.ToLower(siteURL.Hostname())
+		}
 		if siteHost != "" && host == siteHost {
 			c.Next()
 			return
@@ -101,6 +102,7 @@ func HotlinkProtection(cfg *config.Config) gin.HandlerFunc {
 
 func CheckLogin(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 不需要登录检查的情况
 		if cfg.MustLogin == 0 {
 			c.Next()

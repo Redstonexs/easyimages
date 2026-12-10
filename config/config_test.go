@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+)
 
 func TestSetDefaultsSetsSiteIcon(t *testing.T) {
 	cfg := &Config{}
@@ -63,5 +68,99 @@ func TestSetDefaultsFallsBackWhenCapIsIncomplete(t *testing.T) {
 	setDefaults(complete)
 	if complete.CaptchaType != 3 {
 		t.Errorf("fully configured Cap was downgraded to type %d", complete.CaptchaType)
+	}
+}
+
+func TestConfigUpdateDoesNotMutateLiveConfigWhenSaveFails(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// Create a regular file at "config" so Save("config/config.json") fails.
+	if err := os.WriteFile("config", []byte("blocker"), 0644); err != nil {
+		t.Fatalf("create blocker file: %v", err)
+	}
+
+	cfg := &Config{
+		Title:                "Original",
+		MustLogin:            1,
+		DefaultStorageSource: "local",
+		StorageSources:       []StorageSourceConfig{{ID: "local", Name: "本地存储", Type: "local", Enabled: true}},
+	}
+
+	err := Update(cfg, func(next *Config) error {
+		next.Title = "Updated"
+		next.MustLogin = 0
+		next.StorageSources = append(next.StorageSources, StorageSourceConfig{ID: "s3-1", Type: "s3", Enabled: true})
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Update() error = nil, want save failure")
+	}
+	if cfg.Title != "Original" || cfg.MustLogin != 1 || len(cfg.StorageSources) != 1 {
+		t.Fatalf("live config was mutated after failed save: %+v", cfg)
+	}
+}
+
+func TestConfigUpdateAndSnapshotConcurrentRace(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+
+	cfg := &Config{
+		Title:                "v0",
+		MustLogin:            1,
+		DefaultStorageSource: "local",
+		StorageSources:       []StorageSourceConfig{{ID: "local", Name: "本地存储", Type: "local", Enabled: true}},
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					snap := Snapshot(cfg)
+					_ = snap.Title
+					_ = snap.MustLogin
+					_ = len(snap.StorageSources)
+					if len(snap.StorageSources) > 0 {
+						_ = snap.StorageSources[0].ID
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 1; i <= 25; i++ {
+		err := Update(cfg, func(next *Config) error {
+			next.Title = fmt.Sprintf("v%d", i)
+			next.MustLogin = i % 2
+			next.StorageSources = append(next.StorageSources[:1], StorageSourceConfig{
+				ID:      fmt.Sprintf("s3-%d", i),
+				Type:    "s3",
+				Enabled: true,
+			})
+			return nil
+		})
+		if err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Update(%d) error = %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	final := Snapshot(cfg)
+	if final.Title != "v25" || len(final.StorageSources) != 2 {
+		t.Fatalf("final snapshot = %+v, want Title=v25 and 2 storage sources", final)
+	}
+	if cfg.Title != "v0" {
+		t.Fatalf("base cfg was mutated in place: Title=%q", cfg.Title)
 	}
 }

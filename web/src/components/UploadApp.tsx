@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   CloudUpload,
   Code2,
@@ -15,6 +17,7 @@ import {
   Loader2,
   LogIn,
   RefreshCw,
+  RotateCcw,
   Settings,
   Trash2,
   Upload,
@@ -27,10 +30,11 @@ import { createSemaphore } from '@/shared/concurrency'
 import { formatSize } from '@/shared/format'
 import type { LinkFormat } from '@/shared/uploadFormats'
 import { formatResults, resultName } from '@/shared/uploadFormats'
-import { useCopy } from '@/shared/useCopy'
+import { useCopyFeedback } from '@/shared/useCopyFeedback'
 import { notifyToast } from '@/shared/useNotices'
 import { useConfirmDialog } from '@/components/ConfirmDialog'
 import { FadeImage } from '@/components/FadeImage'
+import { PasswordInput } from '@/components/PasswordInput'
 import { SiteHeader } from '@/components/SiteHeader'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -58,12 +62,27 @@ const MAX_RETRIES = 3
 
 const requestSlots = createSemaphore(MAX_CONCURRENT_REQUESTS)
 
+const LINK_FORMAT_KEY = 'easyimage-link-format'
+
 const COPY_FORMATS: Array<{ format: LinkFormat; label: string; shortLabel: string }> = [
-  { format: 'url', label: '全部直链', shortLabel: '直链' },
-  { format: 'markdown', label: '全部 Markdown', shortLabel: 'Markdown' },
-  { format: 'html', label: '全部 HTML', shortLabel: 'HTML' },
-  { format: 'bbcode', label: '全部 BBCode', shortLabel: 'BBCode' }
+  { format: 'url', label: '直链', shortLabel: '直链' },
+  { format: 'markdown', label: 'Markdown', shortLabel: 'Markdown' },
+  { format: 'html', label: 'HTML', shortLabel: 'HTML' },
+  { format: 'bbcode', label: 'BBCode', shortLabel: 'BBCode' }
 ]
+
+function readPreferredLinkFormat(): LinkFormat {
+  if (typeof window === 'undefined') return 'url'
+  try {
+    const stored = window.localStorage.getItem(LINK_FORMAT_KEY)
+    if (stored === 'url' || stored === 'markdown' || stored === 'html' || stored === 'bbcode') {
+      return stored
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return 'url'
+}
 
 function formatSingleLink(result: UploadResult, format: LinkFormat): string {
   const url = result.url || ''
@@ -140,12 +159,21 @@ interface UploadResultCardProps {
   result: ClientUploadResult
   activeFormat: LinkFormat
   deleting?: boolean
+  onFormatChange: (format: LinkFormat) => void
   onCopy: (value: string, successMessage?: string) => Promise<void>
   onPreview: (result: ClientUploadResult) => void
   onDelete?: (result: ClientUploadResult) => void
 }
 
-function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, onDelete }: UploadResultCardProps) {
+function UploadResultCard({
+  result,
+  activeFormat,
+  deleting,
+  onFormatChange,
+  onCopy,
+  onPreview,
+  onDelete
+}: UploadResultCardProps) {
   const [format, setFormat] = useState<LinkFormat>(activeFormat)
   const [copiedKey, setCopiedKey] = useState<string>('')
 
@@ -156,8 +184,8 @@ function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, o
   const formatted = useMemo(() => formatSingleLink(result, format), [result, format])
   const name = resultName(result)
 
-  async function handleCopy(value: string, key: string) {
-    await onCopy(value)
+  async function handleCopy(value: string, key: string, message?: string) {
+    await onCopy(value, message)
     setCopiedKey(key)
     window.setTimeout(() => setCopiedKey(curr => (curr === key ? '' : curr)), 1600)
   }
@@ -188,9 +216,9 @@ function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, o
                 <p className="text-xs text-muted-foreground">存储源：{result.storage_source}</p>
               )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               {result.webp_url && result.webp_url !== result.url && (
-                <Button type="button" variant="ghost" size="xs" onClick={() => void handleCopy(result.webp_url!, 'webp')}>
+                <Button type="button" variant="ghost" size="xs" onClick={() => void handleCopy(result.webp_url!, 'webp', '已复制 WebP 链接')}>
                   {copiedKey === 'webp' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                   {copiedKey === 'webp' ? '已复制' : 'WebP'}
                 </Button>
@@ -206,7 +234,7 @@ function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, o
               {result.del && onDelete && (
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="destructive-ghost"
                   size="xs"
                   disabled={deleting}
                   onClick={() => onDelete(result)}
@@ -218,12 +246,16 @@ function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, o
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="链接格式">
             {COPY_FORMATS.map(option => (
               <button
                 key={option.format}
                 type="button"
-                onClick={() => setFormat(option.format)}
+                aria-pressed={format === option.format}
+                onClick={() => {
+                  setFormat(option.format)
+                  onFormatChange(option.format)
+                }}
                 className={
                   format === option.format
                     ? 'rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground transition-colors cursor-pointer'
@@ -260,7 +292,11 @@ function UploadResultCard({ result, activeFormat, deleting, onCopy, onPreview, o
 }
 
 export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap }) {
-  const copy = useMemo(() => useCopy(notifyToast), [])
+  const { copiedKey, copy: copyWithFeedback } = useCopyFeedback(notifyToast)
+  const copy = useCallback(
+    (value: string, successMessage?: string) => copyWithFeedback(value, '', successMessage),
+    [copyWithFeedback]
+  )
   const { confirm, dialog: confirmDialog } = useConfirmDialog()
 
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -269,11 +305,13 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
   const [isWindowDragging, setIsWindowDragging] = useState(false)
   const [isUploading, setIsUploading] = useState(false)
   const [progressItems, setProgressItems] = useState<ProgressItem[]>([])
+  const [progressExpanded, setProgressExpanded] = useState(true)
   const progressItemsRef = useRef<ProgressItem[]>([])
+  const failedFilesRef = useRef<Map<number, File>>(new Map())
   const [results, setResults] = useState<ClientUploadResult[]>([])
   const [deletingCid, setDeletingCid] = useState<number | null>(null)
   const [totalSize, setTotalSize] = useState(0)
-  const [defaultFormat, setDefaultFormat] = useState<LinkFormat>('url')
+  const [defaultFormat, setDefaultFormat] = useState<LinkFormat>(readPreferredLinkFormat)
   const [previewResult, setPreviewResult] = useState<ClientUploadResult | null>(null)
   const [showApiModal, setShowApiModal] = useState(false)
   const [selectedStorageSource, setSelectedStorageSource] = useState(
@@ -282,6 +320,15 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
 
   const storageSourceRef = useRef(selectedStorageSource)
   storageSourceRef.current = selectedStorageSource
+
+  const selectDefaultFormat = useCallback((format: LinkFormat) => {
+    setDefaultFormat(format)
+    try {
+      window.localStorage.setItem(LINK_FORMAT_KEY, format)
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, [])
 
   const queueRef = useRef<File[]>([])
   const queueIdsRef = useRef<number[]>([])
@@ -303,11 +350,18 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
   const [externalCaptchaToken, setExternalCaptchaToken] = useState('')
   const turnstileRenderedRef = useRef(false)
 
+  const modalOpenRef = useRef(false)
+  modalOpenRef.current = Boolean(previewResult) || showApiModal || showLogin
+
   const maxSizeLabel = useMemo(() => formatSize(bootstrap.config.max_size), [bootstrap.config.max_size])
   const chunkSize = bootstrap.config.chunk_size > 0 ? bootstrap.config.chunk_size : DEFAULT_CHUNK_SIZE
   const uploadedTotal = useMemo(() => progressItems.reduce((sum, item) => sum + item.loaded, 0), [progressItems])
   const settledCount = useMemo(
     () => progressItems.filter(item => item.status === 'success' || item.status === 'error').length,
+    [progressItems]
+  )
+  const failedItems = useMemo(
+    () => progressItems.filter(item => item.status === 'error' && failedFilesRef.current.has(item.id)),
     [progressItems]
   )
   const copyableResults = useMemo(() => results.filter(result => Boolean(result.url)), [results])
@@ -446,9 +500,16 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
     if (fileInputRef.current) fileInputRef.current.value = ''
     const success = finalItems.filter(item => item.status === 'success').length
     const failed = finalItems.filter(item => item.status === 'error').length
-    if (failed === 0 && success > 0) notifyToast(`成功上传 ${success} 张图片`, 'success')
-    else if (success > 0) notifyToast(`${success} 个文件上传成功，${failed} 个失败`, 'warning')
-    else if (failed > 0) notifyToast('上传失败', 'danger')
+    if (failed === 0 && success > 0) {
+      setProgressExpanded(false)
+      notifyToast(`成功上传 ${success} 张图片`, 'success')
+    } else if (success > 0) {
+      setProgressExpanded(true)
+      notifyToast(`${success} 个文件上传成功，${failed} 个失败`, 'warning')
+    } else if (failed > 0) {
+      setProgressExpanded(true)
+      notifyToast('上传失败，可点击重试', 'danger')
+    }
   }, [])
 
   const runWorker = useCallback(async () => {
@@ -476,12 +537,14 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
               }),
               message => patchProgressItem(itemId, { status: 'processing', loaded: file.size, message })
             )
+        failedFilesRef.current.delete(itemId)
         patchProgressItem(itemId, { status: 'success', loaded: file.size, message: formatSize(file.size) })
         if (result.url) {
           const cid = nextResultIdRef.current++
           setResults(prev => [{ ...result, _cid: cid }, ...prev])
         }
       } catch (error) {
+        failedFilesRef.current.set(itemId, file)
         patchProgressItem(itemId, {
           status: 'error',
           loaded: file.size,
@@ -512,6 +575,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
       queueRef.current = []
       queueIdsRef.current = []
       queueCursorRef.current = 0
+      failedFilesRef.current.clear()
     }
 
     const newItems: ProgressItem[] = []
@@ -533,6 +597,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
     const nextItems = freshBatch ? newItems : [...progressItemsRef.current, ...newItems]
     progressItemsRef.current = nextItems
     setProgressItems(nextItems)
+    setProgressExpanded(true)
     setTotalSize(prev => (freshBatch ? addedSize : prev + addedSize))
     uploadingRef.current = true
     setIsUploading(true)
@@ -543,14 +608,50 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
     }
   }, [bootstrap.config.max_size, maxSizeLabel, runWorker])
 
+  const retryFailedItems = useCallback((ids?: number[]) => {
+    if (uploadingRef.current) return
+    const targetIds = ids ?? Array.from(failedFilesRef.current.keys())
+    const entries: Array<{ id: number; file: File }> = []
+    for (const id of targetIds) {
+      const file = failedFilesRef.current.get(id)
+      if (file) entries.push({ id, file })
+    }
+    if (entries.length === 0) return
+
+    const retryIdSet = new Set(entries.map(entry => entry.id))
+    queueRef.current = entries.map(entry => entry.file)
+    queueIdsRef.current = entries.map(entry => entry.id)
+    queueCursorRef.current = 0
+    for (const entry of entries) {
+      failedFilesRef.current.delete(entry.id)
+    }
+
+    const nextItems = progressItemsRef.current.map(item =>
+      retryIdSet.has(item.id)
+        ? { ...item, loaded: 0, status: 'waiting' as const, message: formatSize(item.size) }
+        : item
+    )
+    progressItemsRef.current = nextItems
+    setProgressItems(nextItems)
+    setProgressExpanded(true)
+    setTotalSize(nextItems.reduce((sum, item) => sum + item.size, 0))
+    uploadingRef.current = true
+    setIsUploading(true)
+
+    while (activeWorkersRef.current < MAX_CONCURRENT_FILES && queueCursorRef.current < queueRef.current.length) {
+      activeWorkersRef.current++
+      void runWorker()
+    }
+  }, [runWorker])
+
   useEffect(() => {
     const onDragEnter = (event: DragEvent) => {
-      if (!dragHasFiles(event)) return
+      if (modalOpenRef.current || !dragHasFiles(event)) return
       dragDepthRef.current++
       setIsWindowDragging(true)
     }
     const onDragLeave = (event: DragEvent) => {
-      if (!dragHasFiles(event)) return
+      if (modalOpenRef.current || !dragHasFiles(event)) return
       dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
       if (dragDepthRef.current === 0) {
         setIsWindowDragging(false)
@@ -558,9 +659,11 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
       }
     }
     const onDragOver = (event: DragEvent) => {
+      if (modalOpenRef.current) return
       event.preventDefault()
     }
     const onDrop = (event: DragEvent) => {
+      if (modalOpenRef.current) return
       event.preventDefault()
       dragDepthRef.current = 0
       setIsDragging(false)
@@ -568,7 +671,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
       if (event.dataTransfer?.files?.length) handleFiles(event.dataTransfer.files)
     }
     const onPaste = (event: ClipboardEvent) => {
-      if (isTextEntryTarget(event.target)) return
+      if (modalOpenRef.current || isTextEntryTarget(event.target)) return
       const files = extractImageFiles(event.clipboardData?.items)
       if (files.length === 0) return
       event.preventDefault()
@@ -742,16 +845,22 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
   }
 
   function copyAll(format: LinkFormat) {
-    setDefaultFormat(format)
-    void copy(formatResults(results, format), `已复制 ${copyableResults.length} 条链接`)
+    selectDefaultFormat(format)
+    const label = COPY_FORMATS.find(item => item.format === format)?.shortLabel || '链接'
+    void copyWithFeedback(
+      formatResults(results, format),
+      'copy-all',
+      `已复制全部 ${copyableResults.length} 条 ${label}`
+    )
   }
 
   async function handleDeleteResult(target: ClientUploadResult) {
     if (!target.del || deletingCid !== null) return
     const ok = await confirm({
-      title: '删除已上传图片？',
+      title: '永久删除已上传图片？',
       description: `确认永久删除「${resultName(target) || '该图片'}」？删除后无法恢复。`,
-      confirmLabel: '确认删除'
+      confirmLabel: '确认删除',
+      destructive: true
     })
     if (!ok) return
 
@@ -787,6 +896,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
   useEffect(() => {
     if (!previewResult || copyableResults.length <= 1) return
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isTextEntryTarget(event.target)) return
       if (event.key === 'ArrowLeft') {
         event.preventDefault()
         stepPreview(-1)
@@ -828,8 +938,8 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
           <nav className="flex items-center gap-1" aria-label="主导航">
             {bootstrap.is_admin && (
               <>
-                <Button variant="ghost" size="sm" className="hidden sm:inline-flex" asChild>
-                  <a href="/admin/workspace">
+                <Button variant="ghost" size="sm" asChild>
+                  <a href="/admin/workspace" aria-label="图片库">
                     <FolderOpen className="size-4" />
                     <span className="hidden md:inline">图片库</span>
                   </a>
@@ -974,53 +1084,103 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
         </section>
 
         {progressItems.length > 0 && (
-          <Card aria-live="polite" className="panel-enter gap-4 py-4">
-            <CardContent className="space-y-4">
+          <Card aria-live="polite" className="panel-enter gap-3 py-3.5">
+            <CardContent className="space-y-3">
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2 text-sm">
-                  <span className="font-medium">{overallInfo}</span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs tabular-nums text-muted-foreground">{overallPercent}%</span>
-                    {!isUploading && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <span className="flex items-center gap-2 font-medium">
+                    {isUploading ? (
+                      <Loader2 className="size-4 shrink-0 animate-spin text-foreground" />
+                    ) : failedItems.length > 0 ? (
+                      <AlertCircle className="size-4 shrink-0 text-destructive" />
+                    ) : (
+                      <Check className="size-4 shrink-0 text-foreground" />
+                    )}
+                    <span>{overallInfo}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {!isUploading && failedItems.length > 0 && (
                       <Button
                         type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="关闭上传进度"
-                        onClick={() => {
-                          progressItemsRef.current = []
-                          setProgressItems([])
-                        }}
+                        variant="outline"
+                        size="xs"
+                        onClick={() => retryFailedItems()}
                       >
-                        <X className="size-3.5" />
+                        <RotateCcw className="size-3" />
+                        重试失败 ({failedItems.length})
                       </Button>
+                    )}
+                    {isUploading && (
+                      <span className="font-mono text-xs tabular-nums text-muted-foreground">{overallPercent}%</span>
+                    )}
+                    {!isUploading && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => setProgressExpanded(prev => !prev)}
+                        >
+                          {progressExpanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                          {progressExpanded ? '收起' : '明细'}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label="关闭上传进度"
+                          onClick={() => {
+                            progressItemsRef.current = []
+                            failedFilesRef.current.clear()
+                            setProgressItems([])
+                          }}
+                        >
+                          <X className="size-3.5" />
+                        </Button>
+                      </>
                     )}
                   </div>
                 </div>
-                <Progress value={overallPercent} />
+                {(isUploading || progressExpanded) && <Progress value={overallPercent} />}
               </div>
 
-              <div className="divide-y rounded-lg border bg-muted/20">
-                {progressItems.map(item => (
-                  <div key={item.id} className="flex flex-col gap-1.5 px-3.5 py-2.5">
-                    <div className="flex items-center justify-between gap-3 text-xs">
-                      <span className="flex min-w-0 items-center gap-2 font-medium">
-                        {item.status === 'success' && <Check className="size-3.5 shrink-0" />}
-                        {item.status === 'error' && <AlertCircle className="size-3.5 shrink-0" />}
-                        {(item.status === 'uploading' || item.status === 'processing') && (
-                          <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                        )}
-                        {item.status === 'waiting' && <Clock className="size-3.5 shrink-0 text-muted-foreground" />}
-                        <span className="truncate" title={item.name}>{item.name}</span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                        {item.message}
-                      </span>
+              {(isUploading || progressExpanded) && (
+                <div className="divide-y rounded-lg border bg-muted/20">
+                  {progressItems.map(item => (
+                    <div key={item.id} className="flex flex-col gap-1.5 px-3.5 py-2.5">
+                      <div className="flex items-center justify-between gap-3 text-xs">
+                        <span className="flex min-w-0 items-center gap-2 font-medium">
+                          {item.status === 'success' && <Check className="size-3.5 shrink-0" />}
+                          {item.status === 'error' && <AlertCircle className="size-3.5 shrink-0 text-destructive" />}
+                          {(item.status === 'uploading' || item.status === 'processing') && (
+                            <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                          )}
+                          {item.status === 'waiting' && <Clock className="size-3.5 shrink-0 text-muted-foreground" />}
+                          <span className="truncate" title={item.name}>{item.name}</span>
+                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className={`font-mono text-[11px] tabular-nums ${item.status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
+                            {item.message}
+                          </span>
+                          {!isUploading && item.status === 'error' && failedFilesRef.current.has(item.id) && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() => retryFailedItems([item.id])}
+                            >
+                              <RotateCcw className="size-3" />
+                              重试
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      <Progress value={progressPercent(item)} className="h-1" />
                     </div>
-                    <Progress value={progressPercent(item)} className="h-1" />
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         )}
@@ -1028,28 +1188,52 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
         {results.length > 0 && (
           <section className="space-y-4" aria-label="上传结果">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <h2 className="text-base font-semibold tracking-tight">上传结果</h2>
                 <Badge variant="secondary" className="font-mono tabular-nums">
                   {copyableResults.length}
                 </Badge>
+                <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5" role="group" aria-label="默认链接格式">
+                  {COPY_FORMATS.map(option => (
+                    <button
+                      key={option.format}
+                      type="button"
+                      aria-pressed={defaultFormat === option.format}
+                      onClick={() => selectDefaultFormat(option.format)}
+                      className={`rounded px-2 py-1 text-xs transition-colors cursor-pointer ${
+                        defaultFormat === option.format
+                          ? 'bg-background font-medium text-foreground shadow-2xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {option.shortLabel}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {copyableResults.length > 1 && COPY_FORMATS.map(option => (
+                {copyableResults.length > 1 && (
                   <Button
-                    key={option.format}
                     type="button"
                     size="xs"
-                    variant={defaultFormat === option.format ? 'default' : 'outline'}
-                    onClick={() => copyAll(option.format)}
+                    variant="outline"
+                    onClick={() => copyAll(defaultFormat)}
                   >
-                    <Copy className="size-3" />
-                    {option.label}
+                    {copiedKey === 'copy-all' ? <Check className="size-3.5" /> : <Copy className="size-3" />}
+                    {copiedKey === 'copy-all'
+                      ? '已复制全部'
+                      : `复制全部 ${COPY_FORMATS.find(o => o.format === defaultFormat)?.shortLabel || '链接'} (${copyableResults.length})`}
                   </Button>
-                ))}
-                <Button type="button" size="xs" variant="ghost" onClick={() => setResults([])}>
+                )}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  title="仅清空当前页面显示，不会删除服务器上的图片"
+                  onClick={() => setResults([])}
+                >
                   <X className="size-3.5" />
-                  清空
+                  清空列表
                 </Button>
               </div>
             </div>
@@ -1061,6 +1245,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
                   result={result}
                   activeFormat={defaultFormat}
                   deleting={deletingCid === result._cid}
+                  onFormatChange={selectDefaultFormat}
                   onCopy={copy}
                   onPreview={setPreviewResult}
                   onDelete={item => void handleDeleteResult(item)}
@@ -1137,32 +1322,48 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
                   className="max-h-[66vh] max-w-full rounded object-contain"
                 />
               </div>
-              <DialogFooter>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => void copy(previewResult.url || '')}
-                >
-                  <Copy className="size-3.5" />
-                  复制直链
-                </Button>
-                {previewResult.webp_url && previewResult.webp_url !== previewResult.url && (
+              <DialogFooter className="sm:justify-between">
+                <div>
+                  {previewResult.del && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive-ghost"
+                      disabled={deletingCid === previewResult._cid}
+                      onClick={() => void handleDeleteResult(previewResult)}
+                    >
+                      {deletingCid === previewResult._cid ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+                      删除图片
+                    </Button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    onClick={() => void copy(previewResult.webp_url || '', '已复制 WebP 链接')}
+                    onClick={() => void copyWithFeedback(previewResult.url || '', 'preview-url')}
                   >
-                    <Copy className="size-3.5" />
-                    复制 WebP
+                    {copiedKey === 'preview-url' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                    {copiedKey === 'preview-url' ? '已复制' : '复制直链'}
                   </Button>
-                )}
-                <Button type="button" size="sm" variant="outline" asChild>
-                  <a href={previewResult.url} target="_blank" rel="noopener noreferrer">
-                    <ExternalLink className="size-3.5" />
-                    新窗口打开
-                  </a>
-                </Button>
+                  {previewResult.webp_url && previewResult.webp_url !== previewResult.url && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copyWithFeedback(previewResult.webp_url || '', 'preview-webp', '已复制 WebP 链接')}
+                    >
+                      {copiedKey === 'preview-webp' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                      {copiedKey === 'preview-webp' ? '已复制' : '复制 WebP'}
+                    </Button>
+                  )}
+                  <Button type="button" size="sm" variant="outline" asChild>
+                    <a href={previewResult.url} target="_blank" rel="noopener noreferrer">
+                      <ExternalLink className="size-3.5" />
+                      新窗口打开
+                    </a>
+                  </Button>
+                </div>
               </DialogFooter>
             </>
           )}
@@ -1249,7 +1450,7 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
 
           <form onSubmit={handleLogin} className="space-y-4">
             {loginError && (
-              <Alert variant="emphasis">
+              <Alert variant="destructive">
                 <AlertCircle className="size-4" />
                 <AlertDescription>{loginError}</AlertDescription>
               </Alert>
@@ -1269,9 +1470,8 @@ export default function UploadApp({ bootstrap }: { bootstrap: UploadBootstrap })
 
             <div className="space-y-2">
               <Label htmlFor="login-pass">密码</Label>
-              <Input
+              <PasswordInput
                 id="login-pass"
-                type="password"
                 value={loginPass}
                 onChange={event => setLoginPass(event.target.value)}
                 autoComplete="current-password"

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, Copy, Download, ExternalLink, ImageOff, Info, Loader2, Search, Trash2, X } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, ImageOff, Info, Loader2, Search, Trash2, X } from 'lucide-react'
 import type { GalleryBootstrap, GalleryFile } from '@/types'
 import type { NoticeType } from '@/shared/notify'
 import { adminApi } from '@/shared/adminApi'
 import { runBatchDelete, summarizeBatchDelete } from '@/shared/batchDelete'
+import { isTextEntryTarget } from '@/shared/clipboardFiles'
+import { applySelectionToggle } from '@/shared/selection'
 import { fetchCached, getCached, invalidateCached, setCached } from '@/shared/swrCache'
-import { useCopy } from '@/shared/useCopy'
+import { useCopyFeedback } from '@/shared/useCopyFeedback'
 import { useDelayedLoading } from '@/shared/useDelayedLoading'
 import { useConfirmDialog } from '@/components/ConfirmDialog'
 import { FadeImage } from '@/components/FadeImage'
@@ -29,15 +31,18 @@ function displayName(file: GalleryFile): string {
 }
 
 export default function AdminHistory({ onNotice }: { onNotice: (message: string, type?: NoticeType) => void }) {
-  const copy = useMemo(() => useCopy(onNotice), [onNotice])
+  const { copiedKey, copy } = useCopyFeedback(onNotice)
   const { confirm, dialog: confirmDialog } = useConfirmDialog()
 
   const initialGallery = getCached<GalleryBootstrap>('admin:history:')
   const [loading, setLoading] = useState(!initialGallery)
+  const [deleting, setDeleting] = useState(false)
   const [gallery, setGallery] = useState<GalleryBootstrap | null>(initialGallery ?? null)
   const [selectedImage, setSelectedImage] = useState<GalleryFile | null>(null)
   const [queryInput, setQueryInput] = useState(initialGallery?.q || '')
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const lastSelectedRef = useRef<string | null>(null)
+  const shiftHeldRef = useRef(false)
   const showInitialSkeleton = useDelayedLoading(loading && !gallery)
 
   const inflightRef = useRef<AbortController | null>(null)
@@ -74,7 +79,10 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
       if (controller.signal.aborted) return
       setCached(cacheKey, payload)
       setGallery(payload)
-      setSelected(prev => (next.num ? prev : new Set()))
+      if (!next.num) {
+        lastSelectedRef.current = null
+        setSelected(new Set())
+      }
       if (queryRef.current === typedQuery) setQueryInput(payload.q || '')
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') return
@@ -95,6 +103,7 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
   const activeDate = gallery?.date || ''
   const activeExt = gallery?.ext || gallery?.search || ''
   const files = gallery?.files || []
+  const fileUrls = useMemo(() => files.map(file => file.url), [files])
   const selectedFiles = useMemo(() => files.filter(file => selected.has(file.url)), [files, selected])
   const allSelected = files.length > 0 && selectedFiles.length === files.length
 
@@ -112,6 +121,7 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
   useEffect(() => {
     if (!selectedImage || files.length <= 1) return
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isTextEntryTarget(event.target)) return
       if (event.key === 'ArrowLeft') {
         event.preventDefault()
         stepPreview(-1)
@@ -124,26 +134,26 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [selectedImage, files.length, stepPreview])
 
-  function toggleFile(file: GalleryFile) {
-    setSelected(prev => {
-      const next = new Set(prev)
-      if (next.has(file.url)) next.delete(file.url)
-      else next.add(file.url)
-      return next
-    })
+  function toggleFile(file: GalleryFile, shiftKey = false) {
+    setSelected(prev => applySelectionToggle(prev, fileUrls, file.url, lastSelectedRef.current, shiftKey))
+    lastSelectedRef.current = file.url
   }
 
   function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(files.map(file => file.url)))
+    lastSelectedRef.current = null
+    setSelected(allSelected ? new Set() : new Set(fileUrls))
   }
 
   async function removeOne(file: GalleryFile) {
+    if (deleting) return
     const ok = await confirm({
-      title: '删除图片？',
+      title: '永久删除图片？',
       description: `确认永久删除「${displayName(file)}」？此操作不可恢复。`,
-      confirmLabel: '确认删除'
+      confirmLabel: '确认删除',
+      destructive: true
     })
     if (!ok) return
+    setDeleting(true)
     try {
       const result = await adminApi.deleteHistory(file.path)
       if (result.code === 200) {
@@ -153,12 +163,25 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
         invalidateCached('admin:overview')
         invalidateCached('ws:images:')
         invalidateCached('ws:folders:')
-        setGallery(prev => (prev ? {
-          ...prev,
-          total: Math.max(0, prev.total - 1),
-          files: prev.files.filter(item => item.url !== file.url)
-        } : prev))
-        if (selectedImage?.url === file.url) setSelectedImage(null)
+        const latestFiles = galleryRef.current?.files ?? []
+        const latestIdx = latestFiles.findIndex(item => item.url === file.url)
+        const latestRemaining = latestIdx >= 0 ? latestFiles.filter(item => item.url !== file.url) : null
+        setGallery(prev => {
+          if (!prev) return prev
+          const nextFiles = prev.files.filter(item => item.url !== file.url)
+          const removedCount = prev.files.length - nextFiles.length
+          if (removedCount === 0) return prev
+          return {
+            ...prev,
+            total: Math.max(0, prev.total - removedCount),
+            files: nextFiles
+          }
+        })
+        setSelectedImage(curr => {
+          if (!curr || curr.url !== file.url) return curr
+          if (!latestRemaining || latestRemaining.length === 0) return null
+          return latestRemaining[Math.min(latestIdx, latestRemaining.length - 1)]
+        })
         setSelected(prev => {
           const next = new Set(prev)
           next.delete(file.url)
@@ -170,41 +193,55 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
       }
     } catch (error) {
       onNotice(error instanceof Error ? error.message : '删除失败', 'danger')
+    } finally {
+      setDeleting(false)
     }
   }
 
   async function removeSelected() {
-    if (selectedFiles.length === 0) return
+    if (selectedFiles.length === 0 || deleting) return
     const ok = await confirm({
       title: `批量删除 ${selectedFiles.length} 张图片？`,
       description: '选中的图片将被永久删除且无法恢复。',
-      confirmLabel: '确认批量删除'
+      confirmLabel: '确认批量删除',
+      destructive: true
     })
     if (!ok) return
 
-    const byUrl = new Map(selectedFiles.map(file => [file.url, file]))
-    const outcome = await runBatchDelete(
-      selectedFiles.map(file => file.url),
-      async url => adminApi.deleteHistory(byUrl.get(url)!.path)
-    )
-    const deleted = new Set(outcome.succeeded)
-    if (deleted.size > 0) {
-      invalidateCached('admin:history:')
-      invalidateCached('admin:filer:')
-      invalidateCached('admin:chart')
-      invalidateCached('admin:overview')
-      invalidateCached('ws:images:')
-      invalidateCached('ws:folders:')
+    setDeleting(true)
+    try {
+      const byUrl = new Map(selectedFiles.map(file => [file.url, file]))
+      const outcome = await runBatchDelete(
+        selectedFiles.map(file => file.url),
+        async url => adminApi.deleteHistory(byUrl.get(url)!.path)
+      )
+      const deleted = new Set(outcome.succeeded)
+      if (deleted.size > 0) {
+        invalidateCached('admin:history:')
+        invalidateCached('admin:filer:')
+        invalidateCached('admin:chart')
+        invalidateCached('admin:overview')
+        invalidateCached('ws:images:')
+        invalidateCached('ws:folders:')
+      }
+      setGallery(prev => {
+        if (!prev) return prev
+        const nextFiles = prev.files.filter(item => !deleted.has(item.url))
+        const removedCount = prev.files.length - nextFiles.length
+        if (removedCount === 0) return prev
+        return {
+          ...prev,
+          total: Math.max(0, prev.total - removedCount),
+          files: nextFiles
+        }
+      })
+      setSelectedImage(curr => (curr && deleted.has(curr.url) ? null : curr))
+      setSelected(prev => new Set([...prev].filter(url => !deleted.has(url))))
+      const summary = summarizeBatchDelete(outcome)
+      onNotice(summary.message, summary.type)
+    } finally {
+      setDeleting(false)
     }
-    setGallery(prev => (prev ? {
-      ...prev,
-      total: Math.max(0, prev.total - deleted.size),
-      files: prev.files.filter(item => !deleted.has(item.url))
-    } : prev))
-    if (selectedImage && deleted.has(selectedImage.url)) setSelectedImage(null)
-    setSelected(prev => new Set([...prev].filter(url => !deleted.has(url))))
-    const summary = summarizeBatchDelete(outcome)
-    onNotice(summary.message, summary.type)
   }
 
   if (loading && !gallery) {
@@ -217,6 +254,8 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
   }
 
   if (!gallery) return null
+
+  const isSelecting = selected.size > 0
 
   return (
     <div className="space-y-4">
@@ -298,28 +337,26 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
               value={queryInput}
               onChange={e => setQueryInput(e.target.value)}
               placeholder="搜索原文件名或存储文件名"
-              className="pl-9"
+              className="pl-9 pr-8"
             />
-          </div>
-          <div className="flex items-center gap-2">
-            <Button type="submit" disabled={loading}>
-              {loading && <Loader2 className="size-4 animate-spin" />}
-              搜索
-            </Button>
-            {gallery.q && (
-              <Button
+            {queryInput && (
+              <button
                 type="button"
-                variant="outline"
+                aria-label="清空搜索词"
                 onClick={() => {
                   setQueryInput('')
-                  void load({ q: '' })
+                  if (gallery.q) void load({ q: '' })
                 }}
+                className="absolute top-1/2 right-2 grid size-6 -translate-y-1/2 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
               >
-                <X className="size-4" />
-                清空
-              </Button>
+                <X className="size-3.5" />
+              </button>
             )}
           </div>
+          <Button type="submit" disabled={loading} className="shrink-0">
+            {loading && <Loader2 className="size-4 animate-spin" />}
+            搜索
+          </Button>
         </form>
       </Card>
 
@@ -334,26 +371,9 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
               显示 {files.length} / {gallery.total} 张
             </Badge>
           </div>
-          {selectedFiles.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className="font-mono tabular-nums">
-                已选 {selectedFiles.length}
-              </Badge>
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                onClick={() => void copy(selectedFiles.map(file => file.url).join('\n'), `已复制 ${selectedFiles.length} 条链接`)}
-              >
-                <Copy className="size-3.5" />
-                复制链接
-              </Button>
-              <Button type="button" size="xs" onClick={() => void removeSelected()}>
-                <Trash2 className="size-3.5" />
-                批量删除
-              </Button>
-            </div>
-          )}
+          <span className="text-xs text-muted-foreground">
+            支持 Shift 连选
+          </span>
         </div>
       )}
 
@@ -376,13 +396,25 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
                   <Checkbox
                     checked={isSelected}
                     aria-label={`选择 ${name}`}
-                    onCheckedChange={() => toggleFile(file)}
+                    onPointerDown={event => { shiftHeldRef.current = event.shiftKey }}
+                    onCheckedChange={() => {
+                      const shift = shiftHeldRef.current
+                      shiftHeldRef.current = false
+                      toggleFile(file, shift)
+                    }}
                   />
                 </div>
 
                 <button
                   type="button"
-                  onClick={() => setSelectedImage(file)}
+                  onClick={event => {
+                    if (isSelecting || event.shiftKey) {
+                      toggleFile(file, event.shiftKey)
+                      return
+                    }
+                    setSelectedImage(file)
+                  }}
+                  title={isSelecting ? '点击勾选（支持 Shift 连选），点击文件名查看详情' : `预览 ${name}`}
                   className="checker-well block aspect-[4/3] w-full overflow-hidden border-b cursor-pointer"
                 >
                   <FadeImage
@@ -396,7 +428,14 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
 
                 <div className="flex flex-1 flex-col justify-between gap-2 p-3">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-medium" title={name}>{name}</p>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedImage(file)}
+                      title={name}
+                      className="block max-w-full truncate text-left text-sm font-medium text-foreground underline-offset-4 hover:underline cursor-pointer"
+                    >
+                      {name}
+                    </button>
                     {file.original_name && (
                       <p className="truncate font-mono text-[11px] text-muted-foreground" title={file.name}>
                         {file.name}
@@ -404,22 +443,42 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
                     )}
                   </div>
                   <div className="flex items-center justify-between gap-1 border-t pt-2">
-                    <Button type="button" size="xs" variant="ghost" onClick={() => void copy(file.url)}>
-                      <Copy className="size-3" />
-                      复制
-                    </Button>
-                    <div className="flex items-center gap-1">
-                      <Button size="xs" variant="ghost" asChild>
-                        <a href={file.info_url} target="_blank" rel="noopener noreferrer">
-                          <Info className="size-3" />
-                          详情
-                        </a>
+                    <div className="flex items-center gap-0.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        className="h-6 px-1.5 text-[11px]"
+                        onClick={() => void copy(file.url, `url-${file.url}`)}
+                      >
+                        {copiedKey === `url-${file.url}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                        {copiedKey === `url-${file.url}` ? '已复制' : '链接'}
                       </Button>
-                      <Button type="button" size="xs" variant="outline" onClick={() => void removeOne(file)}>
-                        <Trash2 className="size-3" />
-                        删除
-                      </Button>
+                      {file.webp_url && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="h-6 px-1.5 text-[11px]"
+                          onClick={() => void copy(file.webp_url!, `webp-${file.url}`, '已复制 WebP 链接')}
+                        >
+                          {copiedKey === `webp-${file.url}` ? <Check className="size-3" /> : <Copy className="size-3" />}
+                          {copiedKey === `webp-${file.url}` ? '已复制' : 'WebP'}
+                        </Button>
+                      )}
                     </div>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="destructive-ghost"
+                      className="size-6 shrink-0"
+                      disabled={deleting}
+                      aria-label={`删除 ${name}`}
+                      title="删除"
+                      onClick={() => void removeOne(file)}
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
                   </div>
                 </div>
               </article>
@@ -448,6 +507,53 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
         </div>
       )}
 
+      {selectedFiles.length > 0 && (
+        <div className="sticky bottom-4 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-foreground/25 bg-card/95 px-4 py-3 text-xs shadow-lg backdrop-blur-md">
+          <span className="font-medium tabular-nums">已选 {selectedFiles.length} 张</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => void copy(selectedFiles.map(file => file.url).join('\n'), 'batch-url', `已复制 ${selectedFiles.length} 条链接`)}
+            >
+              {copiedKey === 'batch-url' ? <Check className="size-3" /> : <Copy className="size-3" />}
+              {copiedKey === 'batch-url' ? '已复制' : '复制链接'}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() =>
+                void copy(
+                  selectedFiles.map(file => `![${displayName(file)}](${file.url})`).join('\n'),
+                  'batch-md',
+                  `已复制 ${selectedFiles.length} 条 Markdown`
+                )
+              }
+            >
+              {copiedKey === 'batch-md' ? <Check className="size-3" /> : <Copy className="size-3" />}
+              {copiedKey === 'batch-md' ? '已复制' : 'Markdown'}
+            </Button>
+            <Button type="button" size="xs" variant="destructive" disabled={deleting} onClick={() => void removeSelected()}>
+              {deleting ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
+              {deleting ? '删除中...' : '批量删除'}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                lastSelectedRef.current = null
+                setSelected(new Set())
+              }}
+            >
+              取消选择
+            </Button>
+          </div>
+        </div>
+      )}
+
       <Dialog open={Boolean(selectedImage)} onOpenChange={open => { if (!open) setSelectedImage(null) }}>
         <DialogContent className="sm:max-w-4xl p-4">
           {selectedImage && (
@@ -471,6 +577,7 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
                       size="icon-sm"
                       variant="secondary"
                       aria-label="上一张"
+                      title="上一张 (←)"
                       onClick={() => stepPreview(-1)}
                       className="absolute left-2.5 top-1/2 z-10 -translate-y-1/2 rounded-full border bg-background/85 shadow-sm backdrop-blur-xs hover:bg-background"
                     >
@@ -481,6 +588,7 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
                       size="icon-sm"
                       variant="secondary"
                       aria-label="下一张"
+                      title="下一张 (→)"
                       onClick={() => stepPreview(1)}
                       className="absolute right-2.5 top-1/2 z-10 -translate-y-1/2 rounded-full border bg-background/85 shadow-sm backdrop-blur-xs hover:bg-background"
                     >
@@ -500,31 +608,39 @@ export default function AdminHistory({ onNotice }: { onNotice: (message: string,
                 <Button
                   type="button"
                   size="sm"
-                  variant="destructive"
-                  onClick={() => {
-                    const target = selectedImage
-                    setSelectedImage(null)
-                    void removeOne(target)
-                  }}
+                  variant="destructive-ghost"
+                  disabled={deleting}
+                  onClick={() => void removeOne(selectedImage)}
                 >
-                  <Trash2 className="size-3.5" />
+                  {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
                   删除
                 </Button>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button type="button" size="sm" onClick={() => void copy(selectedImage.url)}>
-                    <Copy className="size-3.5" />
-                    复制链接
+                  <Button type="button" size="sm" onClick={() => void copy(selectedImage.url, 'preview-url')}>
+                    {copiedKey === 'preview-url' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                    {copiedKey === 'preview-url' ? '已复制' : '复制链接'}
                   </Button>
                   {selectedImage.webp_url && (
-                    <Button type="button" size="sm" variant="outline" onClick={() => void copy(selectedImage.webp_url!, '已复制 WebP 链接')}>
-                      <Copy className="size-3.5" />
-                      复制 WebP
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copy(selectedImage.webp_url!, 'preview-webp', '已复制 WebP 链接')}
+                    >
+                      {copiedKey === 'preview-webp' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                      {copiedKey === 'preview-webp' ? '已复制' : '复制 WebP'}
                     </Button>
                   )}
                   <Button variant="outline" size="sm" asChild>
                     <a href={selectedImage.down_url}>
                       <Download className="size-3.5" />
                       下载
+                    </a>
+                  </Button>
+                  <Button variant="outline" size="sm" asChild>
+                    <a href={selectedImage.info_url} target="_blank" rel="noopener noreferrer">
+                      <Info className="size-3.5" />
+                      信息页
                     </a>
                   </Button>
                   <Button variant="outline" size="sm" asChild>

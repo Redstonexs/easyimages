@@ -23,6 +23,7 @@ const maxChunkUploadParts = 10000
 
 func Index(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		if session, ok := service.CurrentSession(c); ok && !session.IsAdmin {
 			c.Redirect(http.StatusFound, "/workspace")
 			return
@@ -95,6 +96,7 @@ func publicChunkSize(cfg *config.Config) int64 {
 // CaptchaAPI 获取验证码
 func CaptchaAPI(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		data := service.GenerateCaptcha(cfg)
 		c.JSON(http.StatusOK, data)
 	}
@@ -102,6 +104,7 @@ func CaptchaAPI(cfg *config.Config) gin.HandlerFunc {
 
 func AdminLoginAPI(cfg *config.Config, store *workspace.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 检查登录速率限制
 		clientIP := c.ClientIP()
 		if !service.CheckLoginRateLimit(clientIP) {
@@ -171,6 +174,7 @@ func accountLogin(cfg *config.Config, store *workspace.Store, user, password str
 
 func Upload(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 检查登录
 		if cfg.MustLogin == 1 {
 			if !service.IsLoggedIn(c) {
@@ -235,6 +239,7 @@ func Upload(cfg *config.Config) gin.HandlerFunc {
 // 大文件被前端切分为小块逐个上传，避免单个请求过大触发网关超时(如Cloudflare 524)
 func ChunkUpload(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 检查登录
 		if cfg.MustLogin == 1 {
 			if !service.IsLoggedIn(c) {
@@ -480,6 +485,7 @@ func storagePathCandidate(pathPrefix string, elems ...string) string {
 // ChunkCleanup 清理失败上传的分片目录
 func ChunkCleanup(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		uploadId := c.PostForm("uploadId")
 		if uploadId == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"result": "failed", "code": 400, "message": "缺少uploadId"})
@@ -519,6 +525,7 @@ func ChunkCleanup(cfg *config.Config) gin.HandlerFunc {
 
 func APIUpload(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// CORS头
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "POST, OPTIONS")
@@ -593,6 +600,7 @@ func APIUpload(cfg *config.Config) gin.HandlerFunc {
 
 func DeleteByHash(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 支持从查询参数和POST表单获取hash
 		hash := c.PostForm("hash")
 		if hash == "" {
@@ -616,8 +624,8 @@ func DeleteByHash(cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		// 删除文件
-		if cfg.ImageRecycle == 1 {
+		// 删除文件（S3 对象无本地回收站，即使开启回收站也直接删除远端对象）
+		if cfg.ImageRecycle == 1 && !service.IsS3Image(path, cfg) {
 			err = service.MoveToRecycle(path, cfg)
 		} else {
 			err = service.DeleteFileWithConfig(path, cfg)
@@ -640,6 +648,7 @@ func DeleteByHash(cfg *config.Config) gin.HandlerFunc {
 
 func DeleteAction(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 检查管理员权限
 		if !service.IsAdmin(c) {
 			c.JSON(http.StatusForbidden, gin.H{
@@ -694,6 +703,7 @@ func DeleteAction(cfg *config.Config) gin.HandlerFunc {
 
 func Info(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		img := c.Query("img")
 		if img == "" {
 			c.HTML(http.StatusBadRequest, "error.html", gin.H{
@@ -722,14 +732,15 @@ func Info(cfg *config.Config) gin.HandlerFunc {
 
 func Download(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		dw := c.Query("dw")
 		if dw == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid parameter"})
 			return
 		}
-		if metadata, ok := service.GetImageMetadata(dw); ok && metadata.StorageType == "s3" {
-			if metadata.URL != "" {
-				c.Redirect(http.StatusFound, metadata.URL)
+		if metadata, ok := service.FindImageMetadata(dw); ok && metadata.StorageType == "s3" {
+			if targetURL := resolvedS3MetadataURL(cfg, metadata); targetURL != "" {
+				c.Redirect(http.StatusFound, targetURL)
 				return
 			}
 		}
@@ -754,18 +765,19 @@ func Download(cfg *config.Config) gin.HandlerFunc {
 
 func Thumbnail(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		img := c.Query("img")
 		if img == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid parameter"})
 			return
 		}
-		if metadata, ok := service.GetImageMetadata(img); ok && metadata.StorageType == "s3" {
+		if metadata, ok := service.FindImageMetadata(img); ok && metadata.StorageType == "s3" {
 			if metadata.ThumbURL != "" {
 				c.Redirect(http.StatusFound, metadata.ThumbURL)
 				return
 			}
-			if metadata.URL != "" {
-				c.Redirect(http.StatusFound, metadata.URL)
+			if targetURL := resolvedS3MetadataURL(cfg, metadata); targetURL != "" {
+				c.Redirect(http.StatusFound, targetURL)
 				return
 			}
 		}
@@ -783,6 +795,7 @@ func Thumbnail(cfg *config.Config) gin.HandlerFunc {
 
 func HideImage(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		key := c.Query("key")
 		if key == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid parameter"})
@@ -816,6 +829,7 @@ func HideImage(cfg *config.Config) gin.HandlerFunc {
 
 func Install(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 检查是否已安装
 		if _, err := os.Stat("config/install.lock"); err == nil {
 			c.Redirect(http.StatusFound, "/")
@@ -841,21 +855,28 @@ func InstallAction(cfg *config.Config) gin.HandlerFunc {
 
 		// 处理安装
 		domain := strings.TrimRight(strings.TrimSpace(c.PostForm("domain")), "/")
-		user := c.PostForm("user")
+		user := strings.TrimSpace(c.PostForm("user"))
 		password := c.PostForm("password")
-
-		if domain != "" {
-			cfg.Domain = domain
-			cfg.ImageURL = domain
-		}
-		if user != "" {
-			cfg.User = user
-		}
-		if password != "" {
-			cfg.Password = service.HashPassword(password)
+		passwordHash, err := service.HashPasswordStrict(password)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"result":  "failed",
+				"message": err.Error(),
+			})
+			return
 		}
 
-		if err := config.Save(cfg); err != nil {
+		if err := config.Update(cfg, func(next *config.Config) error {
+			if domain != "" {
+				next.Domain = domain
+				next.ImageURL = domain
+			}
+			if user != "" {
+				next.User = user
+			}
+			next.Password = passwordHash
+			return nil
+		}); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"result":  "failed",
 				"message": "保存配置失败",
@@ -878,6 +899,7 @@ func InstallAction(cfg *config.Config) gin.HandlerFunc {
 
 func AdminIndex(cfg *config.Config, store *workspace.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		redirect := safeLoginRedirect(c.Query("redirect"), "/admin/manager")
 		if service.IsAdmin(c) {
 			c.Redirect(http.StatusFound, redirect)
@@ -902,6 +924,7 @@ func AdminIndex(cfg *config.Config, store *workspace.Store) gin.HandlerFunc {
 
 func AdminLogin(cfg *config.Config, store *workspace.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		redirect := safeLoginRedirect(c.PostForm("redirect"), "/admin/manager")
 
 		// 检查登录速率限制
@@ -979,6 +1002,7 @@ func safeLoginRedirect(raw, fallback string) string {
 
 func Manager(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		c.HTML(http.StatusOK, "admin_manager.html", adminShellData(c, cfg, "manager"))
 	}
 }
@@ -995,158 +1019,159 @@ func ManagerAction(cfg *config.Config) gin.HandlerFunc {
 			// 数值字段：解析成功且 > 0 时更新（防止零值覆盖）。
 			// 选择框字段：始终有值，直接更新。
 
-			if v := c.PostForm("title"); v != "" {
-				cfg.Title = v
-			}
-			if v := c.PostForm("keywords"); v != "" {
-				cfg.Keywords = v
-			}
-			if v := c.PostForm("description"); v != "" {
-				cfg.Description = v
-			}
-			if v := c.PostForm("tips"); v != "" {
-				cfg.Tips = v
-			}
-			if v := c.PostForm("notice"); v != "" {
-				cfg.Notice = v
-			}
-			if v := c.PostForm("domain"); v != "" {
-				cfg.Domain = v
-				cfg.ImageURL = v
-			}
-			if v := c.PostForm("maxSize"); v != "" {
-				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-					cfg.MaxSize = n
+			if err := config.Update(cfg, func(next *config.Config) error {
+				if v := c.PostForm("title"); v != "" {
+					next.Title = v
 				}
-			}
-			if v := c.PostForm("maxUploadFiles"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.MaxUploadFiles = n
+				if v := c.PostForm("keywords"); v != "" {
+					next.Keywords = v
 				}
-			}
-			if v := c.PostForm("extensions"); v != "" {
-				cfg.Extensions = v
-			}
-			if v := c.PostForm("compress_ratio"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.CompressRatio = n
+				if v := c.PostForm("description"); v != "" {
+					next.Description = v
 				}
-			}
-			if v := c.PostForm("thumbnail"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.Thumbnail = n
+				if v := c.PostForm("tips"); v != "" {
+					next.Tips = v
 				}
-			}
-			if v := c.PostForm("thumbnail_w"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.ThumbnailW = n
+				if v := c.PostForm("notice"); v != "" {
+					next.Notice = v
 				}
-			}
-			if v := c.PostForm("thumbnail_h"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.ThumbnailH = n
+				if v := c.PostForm("domain"); v != "" {
+					next.Domain = v
+					next.ImageURL = v
 				}
-			}
-			if v := c.PostForm("webp_convert"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.WebpConvert = n
+				if v := c.PostForm("maxSize"); v != "" {
+					if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+						next.MaxSize = n
+					}
 				}
-			}
-			if v := c.PostForm("webp_quality"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.WebpQuality = n
+				if v := c.PostForm("maxUploadFiles"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.MaxUploadFiles = n
+					}
 				}
-			}
-			if v := c.PostForm("watermark"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.Watermark = n
+				if v := c.PostForm("extensions"); v != "" {
+					next.Extensions = v
 				}
-			}
-			if v := c.PostForm("waterText"); v != "" {
-				cfg.WaterText = v
-			}
-			if v := c.PostForm("waterPosition"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.WaterPosition = n
+				if v := c.PostForm("compress_ratio"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.CompressRatio = n
+					}
 				}
-			}
-			if v := c.PostForm("textColor"); v != "" {
-				cfg.TextColor = v
-			}
-			if v := c.PostForm("textSize"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					cfg.TextSize = n
+				if v := c.PostForm("thumbnail"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.Thumbnail = n
+					}
 				}
-			}
-			if v := c.PostForm("textFont"); v != "" {
-				cfg.TextFont = v
-			}
-			if v := c.PostForm("waterImg"); v != "" {
-				cfg.WaterImg = v
-			}
-			if v := c.PostForm("mime"); v != "" {
-				cfg.Mime = v
-			}
-			if v := c.PostForm("storage_path"); v != "" {
-				cfg.StoragePath = v
-			}
-			if v := c.PostForm("time_format"); v != "" {
-				cfg.TimeFormat = v
-			}
-			if v := c.PostForm("auto_delete"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.AutoDelete = n
+				if v := c.PostForm("thumbnail_w"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.ThumbnailW = n
+					}
 				}
-			}
-			if v := c.PostForm("mustLogin"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.MustLogin = n
+				if v := c.PostForm("thumbnail_h"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.ThumbnailH = n
+					}
 				}
-			}
-			if v := c.PostForm("captcha"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.Captcha = n
+				if v := c.PostForm("webp_convert"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.WebpConvert = n
+					}
 				}
-			}
-			if v := c.PostForm("captcha_type"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.CaptchaType = n
+				if v := c.PostForm("webp_quality"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.WebpQuality = n
+					}
 				}
-			}
-			if v := c.PostForm("turnstile_site_key"); v != "" {
-				cfg.TurnstileSiteKey = v
-			}
-			if v := c.PostForm("turnstile_secret_key"); v != "" {
-				cfg.TurnstileSecretKey = v
-			}
-			if v := c.PostForm("recaptcha_site_key"); v != "" {
-				cfg.RecaptchaSiteKey = v
-			}
-			if v := c.PostForm("recaptcha_secret_key"); v != "" {
-				cfg.RecaptchaSecretKey = v
-			}
-			if v := c.PostForm("cap_instance_url"); v != "" {
-				cfg.CapInstanceURL = v
-			}
-			if v := c.PostForm("cap_site_key"); v != "" {
-				cfg.CapSiteKey = v
-			}
-			if v := c.PostForm("cap_secret_key"); v != "" {
-				cfg.CapSecretKey = v
-			}
-			if v := c.PostForm("cap_widget_url"); v != "" {
-				cfg.CapWidgetURL = v
-			}
-			if v := c.PostForm("hotlink_protect"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil {
-					cfg.HotlinkProtect = n
+				if v := c.PostForm("watermark"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.Watermark = n
+					}
 				}
-			}
-			// hotlink_domains 允许清空（textarea），始终更新
-			cfg.HotlinkDomains = c.PostForm("hotlink_domains")
-			// 注意：不更新 Password, User, Path, Port, HideKey 等敏感字段
-
-			if err := config.Save(cfg); err != nil {
+				if v := c.PostForm("waterText"); v != "" {
+					next.WaterText = v
+				}
+				if v := c.PostForm("waterPosition"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.WaterPosition = n
+					}
+				}
+				if v := c.PostForm("textColor"); v != "" {
+					next.TextColor = v
+				}
+				if v := c.PostForm("textSize"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						next.TextSize = n
+					}
+				}
+				if v := c.PostForm("textFont"); v != "" {
+					next.TextFont = v
+				}
+				if v := c.PostForm("waterImg"); v != "" {
+					next.WaterImg = v
+				}
+				if v := c.PostForm("mime"); v != "" {
+					next.Mime = v
+				}
+				if v := c.PostForm("storage_path"); v != "" {
+					next.StoragePath = v
+				}
+				if v := c.PostForm("time_format"); v != "" {
+					next.TimeFormat = v
+				}
+				if v := c.PostForm("auto_delete"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.AutoDelete = n
+					}
+				}
+				if v := c.PostForm("mustLogin"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.MustLogin = n
+					}
+				}
+				if v := c.PostForm("captcha"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.Captcha = n
+					}
+				}
+				if v := c.PostForm("captcha_type"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.CaptchaType = n
+					}
+				}
+				if v := c.PostForm("turnstile_site_key"); v != "" {
+					next.TurnstileSiteKey = v
+				}
+				if v := c.PostForm("turnstile_secret_key"); v != "" {
+					next.TurnstileSecretKey = v
+				}
+				if v := c.PostForm("recaptcha_site_key"); v != "" {
+					next.RecaptchaSiteKey = v
+				}
+				if v := c.PostForm("recaptcha_secret_key"); v != "" {
+					next.RecaptchaSecretKey = v
+				}
+				if v := c.PostForm("cap_instance_url"); v != "" {
+					next.CapInstanceURL = v
+				}
+				if v := c.PostForm("cap_site_key"); v != "" {
+					next.CapSiteKey = v
+				}
+				if v := c.PostForm("cap_secret_key"); v != "" {
+					next.CapSecretKey = v
+				}
+				if v := c.PostForm("cap_widget_url"); v != "" {
+					next.CapWidgetURL = v
+				}
+				if v := c.PostForm("hotlink_protect"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						next.HotlinkProtect = n
+					}
+				}
+				// hotlink_domains 允许清空（textarea），始终更新
+				next.HotlinkDomains = c.PostForm("hotlink_domains")
+				// 注意：不更新 Password, User, Path, Port, HideKey 等敏感字段
+				return nil
+			}); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"result": "error",
 					"msg":    "保存失败",
@@ -1171,6 +1196,7 @@ func ManagerAction(cfg *config.Config) gin.HandlerFunc {
 // BatchWebP 批量为存量图片生成 WebP 格式
 func BatchWebP(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		if cfg.WebpConvert == 0 {
 			c.JSON(http.StatusOK, gin.H{
 				"result":  "failed",
@@ -1194,6 +1220,7 @@ func BatchWebP(cfg *config.Config) gin.HandlerFunc {
 
 func Chart(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		c.HTML(http.StatusOK, "admin_chart.html", adminShellData(c, cfg, "chart"))
 	}
 }
@@ -1201,6 +1228,7 @@ func Chart(cfg *config.Config) gin.HandlerFunc {
 // History 历史上传图片（原广场功能）
 func History(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		c.HTML(http.StatusOK, "admin_history.html", adminShellData(c, cfg, "history"))
 	}
 }
@@ -1208,6 +1236,7 @@ func History(cfg *config.Config) gin.HandlerFunc {
 // HistoryDelete 历史图片删除（支持POST表单）
 func HistoryDelete(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		// 支持POST表单
 		url := c.PostForm("url")
 		mode := c.DefaultPostForm("mode", "delete")
@@ -1244,6 +1273,7 @@ func Filer(cfg *config.Config) gin.HandlerFunc {
 
 func AdminDelete(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		cfg := config.Snapshot(cfg)
 		var req struct {
 			URL  string `json:"url"`
 			Mode string `json:"mode"`

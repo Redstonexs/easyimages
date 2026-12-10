@@ -77,7 +77,7 @@ func SaveImageMetadataWithStorage(relativePath, originalName string, size int64,
 		URL:           url,
 		ThumbURL:      thumbURL,
 	})
-	if err := saveImageMetadata(metadata); err != nil {
+	if err := saveImageMetadata(metadata, uploadedAt); err != nil {
 		log.Printf("[Metadata] save failed for %s: %v", relativePath, err)
 	}
 }
@@ -110,28 +110,95 @@ func GetImageMetadata(relativePath string) (ImageMetadata, bool) {
 // FindImageMetadata looks up metadata for relativePath, trying the path's
 // implied month first and falling back across all months for custom folders.
 func FindImageMetadata(relativePath string) (ImageMetadata, bool) {
-	if metadata, ok := GetImageMetadata(relativePath); ok {
-		return metadata, true
+	metadata, _, ok := FindImageMetadataWithMonth(relativePath)
+	return metadata, ok
+}
+
+// FindImageMetadataWithMonth returns the matched metadata entry along with the
+// YYYY-MM monthly file it was stored in.
+func FindImageMetadataWithMonth(relativePath string) (ImageMetadata, string, bool) {
+	if relativePath == "" {
+		return ImageMetadata{}, "", false
+	}
+	month := metadataMonthFromPath(relativePath)
+	if metadataPath, err := safeImageMetadataMonthPath(month); err == nil {
+		if items, err := getImageMetadataMonth(metadataPath); err == nil {
+			if metadata, ok := items[relativePath]; ok {
+				return metadata, month, true
+			}
+		}
 	}
 	if _, explicit := explicitMetadataMonthFromPath(relativePath); explicit {
-		return ImageMetadata{}, false
+		return ImageMetadata{}, "", false
 	}
-	return OpenMetadataSnapshot().Get(relativePath)
+	snapshot := OpenMetadataSnapshot()
+	if len(snapshot.byMonth) == 0 {
+		return ImageMetadata{}, "", false
+	}
+	months := make([]string, 0, len(snapshot.byMonth))
+	for m := range snapshot.byMonth {
+		months = append(months, m)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(months)))
+	for _, m := range months {
+		if metadata, ok := snapshot.byMonth[m][relativePath]; ok {
+			return metadata, m, true
+		}
+	}
+	return ImageMetadata{}, "", false
+}
+
+// DeleteImageMetadataInMonth removes relativePath only from the specified
+// monthly metadata file so same-path entries in other months/buckets remain intact.
+func DeleteImageMetadataInMonth(month, relativePath string) {
+	if relativePath == "" || month == "" {
+		return
+	}
+	imageMetadataMu.Lock()
+	defer imageMetadataMu.Unlock()
+
+	metadataPath, err := safeImageMetadataMonthPath(month)
+	if err != nil {
+		return
+	}
+	deleteImageMetadataFromFileLocked(metadataPath, relativePath)
 }
 
 func DeleteImageMetadata(relativePath string) {
 	if relativePath == "" {
 		return
 	}
-	month := metadataMonthFromPath(relativePath)
-	metadataPath, err := safeImageMetadataMonthPath(month)
-	if err != nil {
-		return
-	}
 
 	imageMetadataMu.Lock()
 	defer imageMetadataMu.Unlock()
 
+	if month, explicit := explicitMetadataMonthFromPath(relativePath); explicit {
+		metadataPath, err := safeImageMetadataMonthPath(month)
+		if err != nil {
+			return
+		}
+		deleteImageMetadataFromFileLocked(metadataPath, relativePath)
+		return
+	}
+
+	files, err := os.ReadDir(imageMetadataDir)
+	if err != nil || len(files) == 0 {
+		return
+	}
+	absDir, err := filepath.Abs(imageMetadataDir)
+	if err != nil {
+		return
+	}
+	for _, file := range files {
+		month, ok := strings.CutSuffix(file.Name(), ".json")
+		if !ok || !file.Type().IsRegular() || !isValidMetadataMonth(month) {
+			continue
+		}
+		deleteImageMetadataFromFileLocked(filepath.Join(absDir, file.Name()), relativePath)
+	}
+}
+
+func deleteImageMetadataFromFileLocked(metadataPath, relativePath string) {
 	items, err := loadImageMetadataMonthLocked(metadataPath)
 	if err != nil || len(items) == 0 {
 		return
@@ -295,8 +362,8 @@ func MetadataMatchesQuery(metadata ImageMetadata, storedName, query string) bool
 		strings.Contains(strings.ToLower(metadata.OriginalBase), query)
 }
 
-func saveImageMetadata(metadata ImageMetadata) error {
-	month := metadataMonthFromPath(metadata.Path)
+func saveImageMetadata(metadata ImageMetadata, uploadedAt time.Time) error {
+	month := metadataMonthForSave(metadata.Path, uploadedAt)
 	metadataPath, err := safeImageMetadataMonthPath(month)
 	if err != nil {
 		return err
@@ -430,6 +497,16 @@ func explicitMetadataMonthFromPath(relativePath string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func metadataMonthForSave(relativePath string, uploadedAt time.Time) string {
+	if month, ok := explicitMetadataMonthFromPath(relativePath); ok {
+		return month
+	}
+	if !uploadedAt.IsZero() {
+		return uploadedAt.Format("2006-01")
+	}
+	return time.Now().Format("2006-01")
 }
 
 func metadataMonthFromPath(relativePath string) string {

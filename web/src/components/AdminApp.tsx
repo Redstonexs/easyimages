@@ -55,6 +55,10 @@ function prefetchAdminView(view: AdminView, isAdmin: boolean) {
 export default function AdminApp({ bootstrap }: { bootstrap: AdminBootstrap }) {
   const [currentView, setCurrentView] = useState<AdminView>(bootstrap.view)
   const [configDirty, setConfigDirty] = useState(false)
+  const currentViewRef = useRef(currentView)
+  currentViewRef.current = currentView
+  const configDirtyRef = useRef(configDirty)
+  configDirtyRef.current = configDirty
   const activeNavRef = useRef<HTMLAnchorElement>(null)
   const { confirm, dialog: confirmDialog } = useConfirmDialog()
 
@@ -68,15 +72,32 @@ export default function AdminApp({ bootstrap }: { bootstrap: AdminBootstrap }) {
 
   useEffect(() => {
     const onPopState = () => {
-      const item = NAV_ITEMS.find(nav => nav.href === window.location.pathname)
-      if (item) {
-        setConfigDirty(false)
-        setCurrentView(item.view)
+      const target = NAV_ITEMS.find(nav => nav.href === window.location.pathname)
+      if (!target || target.view === currentViewRef.current) return
+      if (configDirtyRef.current) {
+        const targetUrl = `${window.location.pathname}${window.location.search}`
+        const currentNav = NAV_ITEMS.find(nav => nav.view === currentViewRef.current)
+        if (currentNav) {
+          window.history.pushState({ view: currentNav.view }, '', currentNav.href)
+        }
+        void confirm({
+          title: '离开当前页面？',
+          description: '系统配置尚未保存，离开后未保存的修改将会丢失。',
+          confirmLabel: '放弃修改并离开'
+        }).then(ok => {
+          if (!ok) return
+          setConfigDirty(false)
+          setCurrentView(target.view)
+          window.history.replaceState({ view: target.view }, '', targetUrl)
+        })
+        return
       }
+      setConfigDirty(false)
+      setCurrentView(target.view)
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [])
+  }, [confirm])
 
   async function navigate(view: AdminView, href: string) {
     if (view === currentView) return

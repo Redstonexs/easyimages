@@ -143,6 +143,10 @@ func (h workspaceHTTP) authenticate(endpoint workspaceEndpoint) gin.HandlerFunc 
 	}
 }
 
+func (h workspaceHTTP) currentConfig() *config.Config {
+	return config.Snapshot(h.cfg)
+}
+
 func (h workspaceHTTP) sameOrigin(c *gin.Context) bool {
 	if c.GetHeader("Sec-Fetch-Site") == "cross-site" {
 		return false
@@ -158,20 +162,21 @@ func (h workspaceHTTP) sameOrigin(c *gin.Context) bool {
 	if strings.EqualFold(origin.Host, c.Request.Host) {
 		return true
 	}
-	site, err := url.Parse(h.cfg.Domain)
+	site, err := url.Parse(h.currentConfig().Domain)
 	return err == nil && origin.Scheme == site.Scheme && strings.EqualFold(origin.Host, site.Host)
 }
 
 func (h workspaceHTTP) workspacePage(c *gin.Context) {
+	cfg := h.currentConfig()
 	c.Header("Cache-Control", "no-store")
 	if h.store == nil {
-		c.HTML(http.StatusServiceUnavailable, "error.html", gin.H{"config": h.cfg, "message": "图片库暂时不可用"})
+		c.HTML(http.StatusServiceUnavailable, "error.html", gin.H{"config": cfg, "message": "图片库暂时不可用"})
 		return
 	}
 	session, loggedIn := service.CurrentSession(c)
 	if !loggedIn || (!session.IsAdmin && !h.store.Authorized(workspace.Identity{ID: session.UserID, AuthVersion: session.AuthVersion})) {
 		if loggedIn {
-			service.ClearSession(c, h.cfg)
+			service.ClearSession(c, cfg)
 		}
 		c.Redirect(http.StatusFound, loginRedirectURL(c))
 		return
@@ -180,7 +185,7 @@ func (h workspaceHTTP) workspacePage(c *gin.Context) {
 		c.Redirect(http.StatusFound, "/admin/workspace")
 		return
 	}
-	c.HTML(http.StatusOK, "admin_manager.html", adminShellData(c, h.cfg, "workspace"))
+	c.HTML(http.StatusOK, "admin_manager.html", adminShellData(c, cfg, "workspace"))
 }
 
 func (h workspaceHTTP) logout(c *gin.Context) {
@@ -188,12 +193,12 @@ func (h workspaceHTTP) logout(c *gin.Context) {
 		c.Status(http.StatusForbidden)
 		return
 	}
-	service.ClearSession(c, h.cfg)
+	service.ClearSession(c, h.currentConfig())
 	c.Redirect(http.StatusSeeOther, "/")
 }
 
 func (h workspaceHTTP) me(c *gin.Context, actor workspace.Identity) error {
-	user, err := h.store.Me(actor, h.cfg.User)
+	user, err := h.store.Me(actor, h.currentConfig().User)
 	return workspaceJSON(c, http.StatusOK, user, err)
 }
 
@@ -210,7 +215,7 @@ func (h workspaceHTTP) createUser(c *gin.Context, actor workspace.Identity) erro
 	if err := readWorkspaceJSON(c, &input); err != nil {
 		return err
 	}
-	user, err := h.store.CreateUser(actor, h.cfg.User, input)
+	user, err := h.store.CreateUser(actor, h.currentConfig().User, input)
 	return workspaceJSON(c, http.StatusCreated, user, err)
 }
 
@@ -255,7 +260,7 @@ func (h workspaceHTTP) folders(c *gin.Context, actor workspace.Identity) error {
 	if err != nil || !withLegacy {
 		return workspaceJSON(c, http.StatusOK, gin.H{"items": items}, err)
 	}
-	folders := readLegacyFolders(h.cfg)
+	folders := readLegacyFolders(h.currentConfig())
 	for _, folder := range items {
 		folders[folder.Path] = workspaceFolder{Folder: folder}
 	}
@@ -287,7 +292,7 @@ func (h workspaceHTTP) deliverySettings() deliverySettings {
 	settings := h.store.Settings()
 	origin := settings.PublicOrigin
 	if origin == "" {
-		origin = strings.TrimRight(h.cfg.Domain, "/")
+		origin = strings.TrimRight(h.currentConfig().Domain, "/")
 	}
 	return deliverySettings{Settings: settings, EffectiveOrigin: origin}
 }
@@ -362,7 +367,7 @@ func (h workspaceHTTP) images(c *gin.Context, actor workspace.Identity) error {
 	}
 	var legacy map[string]workspaceAsset
 	if withLegacy && filter.Limit >= 1 && filter.Limit <= 100 {
-		legacy = readLegacyImages(h.cfg, filter.Folder)
+		legacy = readLegacyImages(h.currentConfig(), filter.Folder)
 		filter.Legacy = make([]workspace.Asset, 0, len(legacy))
 		for _, item := range legacy {
 			filter.Legacy = append(filter.Legacy, item.Asset)
@@ -399,7 +404,7 @@ func (h workspaceHTTP) image(c *gin.Context, actor workspace.Identity) error {
 	id := c.Param("imageID")
 	item, variants, err := h.store.Image(actor, id)
 	if errors.Is(err, workspace.ErrNotFound) && actor.IsAdmin() && len(id) == 32 {
-		if old, ok := findLegacyImageByID(h.cfg, id); ok {
+		if old, ok := findLegacyImageByID(h.currentConfig(), id); ok {
 			return workspaceJSON(c, http.StatusOK, gin.H{"image": old, "variants": []workspaceAsset{}}, nil)
 		}
 	}
@@ -408,8 +413,9 @@ func (h workspaceHTTP) image(c *gin.Context, actor workspace.Identity) error {
 }
 
 func (h workspaceHTTP) uploadImage(c *gin.Context, actor workspace.Identity) error {
+	cfg := h.currentConfig()
 	const multipartOverhead = 1 << 20
-	maxSize := min(h.cfg.MaxSize, math.MaxInt64-multipartOverhead)
+	maxSize := min(cfg.MaxSize, math.MaxInt64-multipartOverhead)
 	bodyLimit := maxSize + multipartOverhead
 	if c.Request.ContentLength > bodyLimit {
 		return workspace.ErrTooLarge
@@ -428,7 +434,7 @@ func (h workspaceHTTP) uploadImage(c *gin.Context, actor workspace.Identity) err
 		return workspace.ValidationError("provide one file and at most one folder field")
 	}
 	header := form.File["file"][0]
-	if !service.IsAllowedExtension(header.Filename, h.cfg) {
+	if !service.IsAllowedExtension(header.Filename, cfg) {
 		return workspace.ErrUnsupportedImage
 	}
 	file, err := header.Open()

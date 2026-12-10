@@ -88,8 +88,8 @@
             </div>
             <div class="field">
                 <label for="install-pass">管理员密码</label>
-                <input id="install-pass" type="password" name="password" required placeholder="请设置安全密码">
-                <p class="hint">建议使用至少 8 位包含字母与数字的密码</p>
+                <input id="install-pass" type="password" name="password" required maxlength="72" placeholder="请设置安全密码">
+                <p class="hint">建议使用至少 8 位包含字母与数字的密码（最多 72 字节）</p>
             </div>
             <button type="submit">完成安装</button>
         </form>

@@ -229,14 +229,28 @@ func setSessionCookie(c *gin.Context, cfg *config.Config, value string, maxAge i
 	c.SetCookie("session", value, maxAge, "/", "", strings.HasPrefix(cfg.Domain, "https"), true)
 }
 
-// HashPassword 使用bcrypt对密码进行哈希
-func HashPassword(password string) string {
+// HashPasswordStrict 使用 bcrypt 对密码进行哈希，失败时返回明确错误（如超过 72 字节）。
+func HashPasswordStrict(password string) (string, error) {
+	if password == "" {
+		return "", fmt.Errorf("密码不能为空")
+	}
+	if len(password) > 72 {
+		return "", fmt.Errorf("密码长度不能超过 72 字节")
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		// 如果bcrypt失败，返回空字符串
+		return "", fmt.Errorf("密码哈希失败: %w", err)
+	}
+	return string(hash), nil
+}
+
+// HashPassword 使用bcrypt对密码进行哈希
+func HashPassword(password string) string {
+	hash, err := HashPasswordStrict(password)
+	if err != nil {
 		return ""
 	}
-	return string(hash)
+	return hash
 }
 
 // CheckPassword 检查密码是否匹配
@@ -668,13 +682,24 @@ func DeleteFile(path string) error {
 	return DeleteFileWithConfig(path, config.Get())
 }
 
+// IsS3Image reports whether path resolves to an S3-backed image in metadata.
+func IsS3Image(path string, cfg *config.Config) bool {
+	if cfg == nil {
+		cfg = config.Get()
+	}
+	cleanedPath := trimConfiguredOrigins(path, cfg)
+	metadata, ok := FindImageMetadata(cleanedPath)
+	return ok && metadata.StorageType == "s3"
+}
+
 // DeleteFileWithConfig 使用指定配置删除图片及其关联缩略图/WebP 副本。
 func DeleteFileWithConfig(path string, cfg *config.Config) error {
 	if cfg == nil {
 		cfg = config.Get()
 	}
 	cleanedPath := trimConfiguredOrigins(path, cfg)
-	if metadata, ok := GetImageMetadata(cleanedPath); ok && metadata.StorageType == "s3" {
+	metadata, metadataMonth, hasMetadata := FindImageMetadataWithMonth(cleanedPath)
+	if hasMetadata && metadata.StorageType == "s3" {
 		source, sourceOK := cfg.StorageSourceByID(metadata.StorageSource)
 		if !sourceOK || source.Type != "s3" {
 			return fmt.Errorf("storage source not found")
@@ -686,7 +711,7 @@ func DeleteFileWithConfig(path string, cfg *config.Config) error {
 		if err := store.Delete(context.Background(), metadata.ObjectKey); err != nil {
 			return err
 		}
-		DeleteImageMetadata(cleanedPath)
+		DeleteImageMetadataInMonth(metadataMonth, cleanedPath)
 		return nil
 	}
 
@@ -700,7 +725,9 @@ func DeleteFileWithConfig(path string, cfg *config.Config) error {
 		return err
 	}
 	cleanupCompanionFiles(cleanedPath, cfg)
-	DeleteImageMetadata(cleanedPath)
+	if hasMetadata {
+		DeleteImageMetadataInMonth(metadataMonth, cleanedPath)
+	}
 	return nil
 }
 
@@ -730,7 +757,11 @@ func cleanupCompanionFiles(userPath string, cfg *config.Config) {
 		return
 	}
 	thumbName := sanitizeFilename(strings.ReplaceAll(relFromBase, string(filepath.Separator), "_"))
-	_ = os.Remove(filepath.Join(baseDir, "cache", thumbName))
+	encodedThumbPath, rawThumbPath := thumbnailCachePaths(filepath.Join(baseDir, "cache"), thumbName)
+	_ = os.Remove(rawThumbPath)
+	if encodedThumbPath != rawThumbPath {
+		_ = os.Remove(encodedThumbPath)
+	}
 
 	slashRel := filepath.ToSlash(relFromBase)
 	if !strings.HasPrefix(slashRel, "webp/") && !strings.EqualFold(filepath.Ext(relFromBase), ".webp") {
@@ -822,7 +853,7 @@ func DeleteDirectoryWithConfig(path string, cfg *config.Config) error {
 
 // GetImageInfo 获取图片信息
 func GetImageInfo(img string, cfg *config.Config) (map[string]interface{}, error) {
-	if metadata, ok := GetImageMetadata(img); ok && metadata.StorageType == "s3" {
+	if metadata, ok := FindImageMetadata(img); ok && metadata.StorageType == "s3" {
 		url := metadata.URL
 		if url == "" {
 			if source, sourceOK := cfg.StorageSourceByID(metadata.StorageSource); sourceOK {
@@ -855,7 +886,7 @@ func GetImageInfo(img string, cfg *config.Config) (map[string]interface{}, error
 	if err != nil {
 		return nil, err
 	}
-	metadata, _ := GetImageMetadata(img)
+	metadata, _ := FindImageMetadata(img)
 	displayName := info.Name()
 	if metadata.OriginalName != "" {
 		displayName = metadata.OriginalName
@@ -885,19 +916,21 @@ func GenerateThumbnail(img string, cfg *config.Config) (string, error) {
 	cacheDir := filepath.Join(baseDir, "cache")
 	relFromBase, _ := filepath.Rel(baseDir, cleanPath)
 	thumbName := sanitizeFilename(strings.ReplaceAll(relFromBase, string(filepath.Separator), "_"))
-	thumbPath := filepath.Join(cacheDir, thumbName)
+	encodedThumbPath, rawThumbPath := thumbnailCachePaths(cacheDir, thumbName)
 
-	// 命中缓存直接返回，无需每次调用 os.MkdirAll
-	if _, err := os.Stat(thumbPath); err == nil {
-		return thumbPath, nil
+	if cached, ok := findCachedThumbnail(encodedThumbPath, rawThumbPath); ok {
+		return cached, nil
 	}
 
-	unlock := lockThumbnail(thumbPath)
+	unlock := lockThumbnail(rawThumbPath)
 	defer unlock()
 
 	// Double-check after acquiring the per-thumbnail lock to avoid cache stampedes.
-	if _, err := os.Stat(thumbPath); err == nil {
-		return thumbPath, nil
+	if cached, ok := findCachedThumbnail(encodedThumbPath, rawThumbPath); ok {
+		return cached, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(encodedThumbPath), 0755); err != nil {
+		return "", fmt.Errorf("failed to create cache directory: %w", err)
 	}
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create cache directory: %w", err)
@@ -906,30 +939,50 @@ func GenerateThumbnail(img string, cfg *config.Config) (string, error) {
 	// 打开原始图片（cleanPath 由 getSafePath 通过 Rel+Join 重建，非污点值）
 	srcImg, err := imageutil.Open(cleanPath)
 	if err != nil {
-		// 如果无法打开（如非图片文件），复制原文件
+		// 如果无法打开（如 SVG、动态 WebP 等），复制原文件
 		src, err := os.Open(cleanPath)
 		if err != nil {
 			return "", err
 		}
 		defer src.Close()
 
-		dst, err := os.Create(thumbPath)
+		dst, err := os.Create(rawThumbPath)
 		if err != nil {
 			return "", err
 		}
 		defer dst.Close()
 
 		_, err = io.Copy(dst, src)
-		return thumbPath, err
+		return rawThumbPath, err
 	}
 
 	// 生成缩略图 - 居中裁剪
 	cropped := imageutil.CropToRatio(srcImg, cfg.ThumbnailW, cfg.ThumbnailH)
 	thumbImg := imageutil.Resize(cropped, cfg.ThumbnailW, cfg.ThumbnailH)
 
-	// 保存缩略图
-	err = imageutil.Save(thumbImg, thumbPath, imageutil.EncodeOptions{})
-	return thumbPath, err
+	// 保存缩略图（如 WebP 无纯 Go 编码器时以 PNG 保存，避免扩展名与内容不匹配及编码失败）
+	err = imageutil.Save(thumbImg, encodedThumbPath, imageutil.EncodeOptions{})
+	return encodedThumbPath, err
+}
+
+func thumbnailCachePaths(cacheDir, thumbName string) (encodedThumbPath, rawThumbPath string) {
+	rawThumbPath = filepath.Join(cacheDir, thumbName)
+	if imageutil.CanEncode(rawThumbPath) {
+		return rawThumbPath, rawThumbPath
+	}
+	return filepath.Join(cacheDir, "png", thumbName+".png"), rawThumbPath
+}
+
+func findCachedThumbnail(encodedThumbPath, rawThumbPath string) (string, bool) {
+	if _, err := os.Stat(encodedThumbPath); err == nil {
+		return encodedThumbPath, true
+	}
+	if rawThumbPath != encodedThumbPath {
+		if _, err := os.Stat(rawThumbPath); err == nil {
+			return rawThumbPath, true
+		}
+	}
+	return "", false
 }
 
 // ValidateURLPath 验证 URL 路径参数的安全性。

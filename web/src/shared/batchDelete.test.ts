@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { runBatchDelete, summarizeBatchDelete } from './batchDelete'
+import {
+  expandWorkspaceBatchDeleteOutcome,
+  planWorkspaceBatchDelete,
+  runBatchDelete,
+  summarizeBatchDelete
+} from './batchDelete'
 
 const ok = { code: 200, msg: 'deleted' }
 
@@ -58,5 +63,44 @@ describe('summarizeBatchDelete', () => {
   it('reports partial failure as a warning', () => {
     expect(summarizeBatchDelete({ succeeded: ['a'], failed: [{ key: 'b', message: '找不到文件' }] }))
       .toEqual({ message: '1 个已删除，1 个失败（找不到文件）', type: 'warning' })
+  })
+})
+
+describe('workspace batch delete cascade planning', () => {
+  it('skips variant requests whose parent original is also selected and counts them as deleted', () => {
+    const selected = [
+      { id: 'orig-1' },
+      { id: 'var-1a', image_id: 'orig-1' },
+      { id: 'var-2a', image_id: 'orig-2' },
+      { id: 'legacy-1', legacy: true }
+    ]
+
+    const plan = planWorkspaceBatchDelete(selected)
+    expect(plan.directTargets.map(item => item.id)).toEqual(['orig-1', 'var-2a', 'legacy-1'])
+    expect(plan.cascadedByOriginal.get('orig-1')).toEqual(['var-1a'])
+
+    const expanded = expandWorkspaceBatchDeleteOutcome(
+      { succeeded: ['orig-1', 'var-2a', 'legacy-1'], failed: [] },
+      plan.cascadedByOriginal
+    )
+    expect(expanded.failed).toEqual([])
+    expect(expanded.succeeded.sort()).toEqual(['legacy-1', 'orig-1', 'var-1a', 'var-2a'])
+  })
+
+  it('propagates parent failure to cascaded variants', () => {
+    const plan = planWorkspaceBatchDelete([
+      { id: 'orig-1' },
+      { id: 'var-1a', image_id: 'orig-1' }
+    ])
+
+    const expanded = expandWorkspaceBatchDeleteOutcome(
+      { succeeded: [], failed: [{ key: 'orig-1', message: '删除失败' }] },
+      plan.cascadedByOriginal
+    )
+    expect(expanded.succeeded).toEqual([])
+    expect(expanded.failed).toEqual([
+      { key: 'orig-1', message: '删除失败' },
+      { key: 'var-1a', message: '删除失败' }
+    ])
   })
 })

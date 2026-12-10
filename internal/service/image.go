@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"image"
-	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
@@ -241,7 +240,7 @@ func ProcessS3Upload(ctx context.Context, fileHeader *multipart.FileHeader, cfg 
 func BuildUploadTarget(originalFilename string, cfg *config.Config, source config.StorageSourceConfig) (UploadTarget, error) {
 	originalName := OriginalUploadName(originalFilename)
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(originalName), "."))
-	if !isAllowedExtension(ext, cfg.Extensions) {
+	if !IsAllowedExtension(originalName, cfg) {
 		return UploadTarget{}, fmt.Errorf("不支持的文件格式: %s", ext)
 	}
 	now := time.Now()
@@ -259,8 +258,12 @@ func BuildUploadTarget(originalFilename string, cfg *config.Config, source confi
 	return UploadTarget{OriginalName: originalName, BaseName: baseName, Ext: ext, StoragePath: storagePath, FileName: fileName, RelativePath: relativePath, ObjectKey: objectKey, UploadedAt: now}, nil
 }
 
-// isAllowedExtension 检查扩展名是否允许（忽略大小写及逗号周围空白）。
+// defaultAllowedExtensions is used when config.Extensions is empty.
+var defaultAllowedExtensions = []string{"jpg", "jpeg", "png", "gif", "bmp", "webp", "ico", "jfif", "tif", "tga", "svg"}
+
+// isAllowedExtension 检查扩展名是否允许（忽略大小写、前导点及逗号周围空白）。
 func isAllowedExtension(ext, allowedExtensions string) bool {
+	ext = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
 	if allowedExtensions == "" || ext == "" {
 		return false
 	}
@@ -268,7 +271,8 @@ func isAllowedExtension(ext, allowedExtensions string) bool {
 	for rest != "" {
 		var item string
 		item, rest, _ = strings.Cut(rest, ",")
-		if strings.EqualFold(strings.TrimSpace(item), ext) {
+		candidate := strings.TrimPrefix(strings.TrimSpace(item), ".")
+		if candidate != "" && strings.EqualFold(candidate, ext) {
 			return true
 		}
 	}
@@ -296,8 +300,10 @@ func AddWatermark(imgPath string, cfg *config.Config) error {
 
 	switch cfg.Watermark {
 	case 1: // 文字水印
-		// 创建水印图片
-		watermarkImg := createTextWatermark(cfg.WaterText, cfg.TextSize, color.RGBA{255, 0, 0, 128})
+		if strings.TrimSpace(cfg.WaterText) == "" {
+			return nil
+		}
+		watermarkImg := createTextWatermark(cfg.WaterText, cfg.TextSize, cfg.TextFont, parseWatermarkColor(cfg.TextColor))
 
 		// 计算水印位置
 		bounds := img.Bounds()
@@ -333,38 +339,6 @@ func AddWatermark(imgPath string, cfg *config.Config) error {
 	}
 
 	return nil
-}
-
-// createTextWatermark 创建文字水印图片
-func createTextWatermark(text string, fontSize int, clr color.RGBA) image.Image {
-	// 计算文字宽度（近似值）
-	charWidth := fontSize * 6 / 10
-	textWidth := len(text)*charWidth + 20
-	textHeight := fontSize + 20
-
-	// 创建透明背景
-	img := image.NewRGBA(image.Rect(0, 0, textWidth, textHeight))
-
-	// 绘制文字（简单实现，使用像素点绘制）
-	drawText(img, text, 10, fontSize+5, clr)
-
-	return img
-}
-
-// drawText 绘制文字（简化实现）
-func drawText(img *image.RGBA, text string, x, y int, clr color.RGBA) {
-	for i, ch := range text {
-		drawChar(img, ch, x+i*12, y, clr)
-	}
-}
-
-// drawChar 绘制单个字符（简化实现）
-func drawChar(img *image.RGBA, ch rune, x, y int, clr color.RGBA) {
-	for dy := 0; dy < 10; dy++ {
-		for dx := 0; dx < 8; dx++ {
-			img.Set(x+dx, y-dy, clr)
-		}
-	}
 }
 
 // calculatePosition 计算水印位置
@@ -935,18 +909,35 @@ func getCwebpPath() (string, error) {
 	return cwebpPath, cwebpErr
 }
 
-// GetAllowedExtensions 获取允许的扩展名
+// GetAllowedExtensions 获取规范化后的允许扩展名列表（小写、去空白与前导点）。
 func GetAllowedExtensions(cfg *config.Config) []string {
-	if cfg.Extensions == "" {
-		return []string{"jpg", "jpeg", "png", "gif", "bmp", "webp", "ico", "jfif", "tif", "tga", "svg"}
+	if cfg == nil || strings.TrimSpace(cfg.Extensions) == "" {
+		return slices.Clone(defaultAllowedExtensions)
 	}
-	return strings.Split(cfg.Extensions, ",")
+	parts := strings.Split(cfg.Extensions, ",")
+	exts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(part), "."))
+		if ext != "" {
+			exts = append(exts, ext)
+		}
+	}
+	if len(exts) == 0 {
+		return slices.Clone(defaultAllowedExtensions)
+	}
+	return exts
 }
 
-// IsAllowedExtension 检查扩展名是否允许
+// IsAllowedExtension 检查扩展名是否允许（与首页上传使用同一套大小写与空白处理规则）。
 func IsAllowedExtension(filename string, cfg *config.Config) bool {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
-	return slices.Contains(GetAllowedExtensions(cfg), ext)
+	if ext == "" {
+		return false
+	}
+	if cfg == nil || strings.TrimSpace(cfg.Extensions) == "" {
+		return slices.Contains(defaultAllowedExtensions, ext)
+	}
+	return isAllowedExtension(ext, cfg.Extensions)
 }
 
 // CheckSVGSecurity 检查SVG安全性，防止XSS攻击

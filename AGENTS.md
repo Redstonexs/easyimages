@@ -121,8 +121,9 @@
 
 ## CI And Release
 
-- CodeQL runs on `master` push/PR and weekly, analyzing Go with autobuild and JS/TS with no build.
-- Release workflow is manual on `master`: bumps `config.Version`, commits `release: vX.Y.Z`, tags, pushes, and creates a GitHub release.
-- `config.Version` is a `var` so Docker builds can override it with `-ldflags -X easyimage/config.Version=...`.
-- Docker image workflow builds on pushes to `dev`, after a successful Release workflow from `master`, or manual dispatch on `dev`; release images are tagged `latest`, version, and `vversion`, while dev images use `dev` and `dev-sha`.
-- Keep Docker builds `CGO_ENABLED=0`; the Dockerfile passes `VERSION` as a build arg and installs runtime `libwebp-tools` for `cwebp`.
+- Workflows are split cleanly into 3 files under `.github/workflows/`: `ci.yml`, `release.yml`, and `codeql.yml`.
+- `ci.yml` runs frontend (`npm audit`, typecheck, Vitest, Vite build) and backend (`govulncheck`, `go vet`, `go test -race`, static `CGO_ENABLED=0` build) on `master`/`dev` pushes and PRs.
+- `codeql.yml` runs on `master` push/PR and weekly, analyzing Go with `autobuild` and JS/TS with `none`.
+- `release.yml` is tag-driven: push a local SemVer tag (`git tag vX.Y.Z && git push origin vX.Y.Z`, or prerelease `vX.Y.Z-rc.1`) to verify frontend/backend, cross-compile and package `linux/amd64`, `linux/arm64`, and `windows/amd64` archives with `checksums.txt`, publish a GitHub Release with auto-generated notes, and build/push multi-arch (`linux/amd64,linux/arm64`) Docker Hub images (`latest` for stable tags only, plus `X.Y.Z` and `vX.Y.Z`). Pushing to `dev` builds/pushes `dev` and `dev-<sha>` Docker images.
+- `config.Version` is a `var` overridden at build time via `-ldflags "-X easyimage/config.Version=..."` (no bot commits bumping `config/config.go`).
+- Keep Docker builds `CGO_ENABLED=0` with `--platform=$BUILDPLATFORM` native cross-compilation; `Dockerfile` passes `VERSION` as a build arg and installs runtime `libwebp-tools` for `cwebp`.

@@ -65,7 +65,7 @@ export function createS3StorageSource(existing: StorageSourceConfig[]): StorageS
     name: 'S3 存储',
     type: 's3',
     enabled: false,
-    s3_region: 'auto'
+    s3_region: ''
   })
 }
 
@@ -98,6 +98,9 @@ export function validateStorageSources(sources: StorageSourceConfig[], defaultSo
 
     if (source.type === 's3' && source.enabled) {
       if (!source.s3_bucket) messages.push(`${label} 启用时必须填写 Bucket`)
+      if (!source.s3_endpoint && (!source.s3_region || source.s3_region.toLowerCase() === 'auto')) {
+        messages.push(`${label} 使用 AWS S3 默认端点时必须填写具体的 Region（如 us-east-1）`)
+      }
       if (!source.s3_access_key_id) messages.push(`${label} 启用时必须填写 Access Key ID`)
       if (!source.s3_access_key_secret && !source.s3_secret_set) {
         messages.push(`${label} 启用时必须填写 Access Key Secret`)

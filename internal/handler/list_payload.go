@@ -191,8 +191,8 @@ func escapeQueryPath(p string) string {
 }
 
 func imageURLForMetadata(cfg *config.Config, relativePath string, metadata service.ImageMetadata) string {
-	if metadata.URL != "" {
-		return metadata.URL
+	if url := resolvedS3MetadataURL(cfg, metadata); url != "" {
+		return url
 	}
 	return strings.TrimRight(cfg.Domain, "/") + relativePath
 }

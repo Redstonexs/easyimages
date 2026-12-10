@@ -4,6 +4,7 @@ import type { NoticeType } from '@/shared/notify'
 import { formatSize } from '@/shared/format'
 import type { WorkspaceSettings, WorkspaceUser } from '@/shared/workspaceApi'
 import { workspaceApi } from '@/shared/workspaceApi'
+import { PasswordInput } from '@/components/PasswordInput'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -175,9 +176,8 @@ export default function WorkspaceAdmin({
 
             <div className="space-y-1.5">
               <Label htmlFor="ws-password">{editing ? '新密码（留空则不修改）' : '初始密码'}</Label>
-              <Input
+              <PasswordInput
                 id="ws-password"
-                type="password"
                 value={password}
                 onChange={e => setPassword(e.target.value)}
                 minLength={8}
@@ -224,7 +224,7 @@ export default function WorkspaceAdmin({
             </div>
 
             {userError && (
-              <Alert variant="emphasis">
+              <Alert variant="destructive">
                 <AlertCircle className="size-4" />
                 <AlertDescription>{userError}</AlertDescription>
               </Alert>
@@ -282,7 +282,7 @@ export default function WorkspaceAdmin({
           )}
 
           {settingsError && (
-            <Alert variant="emphasis">
+            <Alert variant="destructive">
               <AlertCircle className="size-4" />
               <AlertDescription>{settingsError}</AlertDescription>
             </Alert>

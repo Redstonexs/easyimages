@@ -35,10 +35,20 @@ type EncodeOptions struct {
 	PNGCompression png.CompressionLevel
 }
 
+// CanEncode reports whether Save has an encoder for the extension of name.
+func CanEncode(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".tif", ".tiff", ".bmp":
+		return true
+	default:
+		return false
+	}
+}
+
 func Save(img image.Image, name string, options EncodeOptions) error {
 	var encode func(io.Writer) error
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".jpg", ".jpeg":
+	case ".jpg", ".jpeg", ".jfif":
 		quality := options.JPEGQuality
 		if quality == 0 {
 			quality = 95
@@ -60,15 +70,39 @@ func Save(img image.Image, name string, options EncodeOptions) error {
 	default:
 		return fmt.Errorf("unsupported image extension %q", filepath.Ext(name))
 	}
-	file, err := os.Create(name)
+	dir := filepath.Dir(name)
+	tmp, err := os.CreateTemp(dir, ".easyimage-save-*")
 	if err != nil {
 		return err
 	}
-	err = encode(file)
-	if closeErr := file.Close(); err == nil {
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	err = encode(tmp)
+	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	return err
+	if err != nil {
+		return err
+	}
+
+	perm := os.FileMode(0644)
+	if info, statErr := os.Stat(name); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, name); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func Clone(img image.Image) *image.NRGBA {

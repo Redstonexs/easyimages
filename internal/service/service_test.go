@@ -2,10 +2,15 @@ package service
 
 import (
 	"easyimage/config"
+	"easyimage/internal/imageutil"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestGetFileListLimited(t *testing.T) {
@@ -138,5 +143,226 @@ func TestCollectDirStatsSkipsDotfilesAndNonImages(t *testing.T) {
 	}
 	if stats.DailyCounts["2026/05/01"] != 1 {
 		t.Fatalf("DailyCounts = %#v, want 2026/05/01:1", stats.DailyCounts)
+	}
+}
+
+func TestDeleteFileWithConfigDeletesCustomFolderS3AcrossMonths(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	var deletedPath string
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		deletedPath = r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer s3Server.Close()
+
+	cfg := &config.Config{
+		Domain: "https://img.example.com",
+		Path:   "/i/",
+		StorageSources: []config.StorageSourceConfig{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+			{
+				ID:                "s3-main",
+				Name:              "S3",
+				Type:              "s3",
+				Enabled:           true,
+				S3Endpoint:        s3Server.URL,
+				S3Region:          "auto",
+				S3Bucket:          "images",
+				S3AccessKeyID:     "ak",
+				S3AccessKeySecret: "sk",
+				S3ForcePathStyle:  true,
+			},
+		},
+	}
+
+	// Store in a custom folder without YYYY/MM during a past month.
+	const relPath = "/i/custom/archive.jpg"
+	pastUpload := time.Date(2025, 1, 15, 8, 30, 0, 0, time.UTC)
+	SaveImageMetadataWithStorage(
+		relPath, "archive.jpg", 42, "web", pastUpload,
+		"s3-main", "s3", "custom/archive.jpg",
+		s3Server.URL+"/images/custom/archive.jpg",
+		s3Server.URL+"/images/custom/archive.jpg",
+	)
+	if _, err := os.Stat(filepath.Join("admin", "logs", "metadata", "2025-01.json")); err != nil {
+		t.Fatalf("expected metadata in 2025-01.json: %v", err)
+	}
+
+	if err := DeleteFileWithConfig(relPath, cfg); err != nil {
+		t.Fatalf("DeleteFileWithConfig() error = %v", err)
+	}
+	if deletedPath != "/images/custom/archive.jpg" {
+		t.Fatalf("S3 DELETE path = %q, want /images/custom/archive.jpg", deletedPath)
+	}
+	if _, ok := FindImageMetadata(relPath); ok {
+		t.Fatal("custom-folder S3 metadata was not removed from past month file")
+	}
+}
+
+func TestGenerateThumbnailSupportsLocalWebPAndCleansCache(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	// Minimal valid 4x4 lossless static WebP image.
+	validWebP := []byte{
+		0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+		0x56, 0x50, 0x38, 0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x03, 0xc0, 0x00,
+		0x00, 0x07, 0x50, 0xbc, 0x2a, 0xd4, 0xbc, 0xff, 0x81, 0x88, 0xe8, 0x7f,
+		0x00, 0x00,
+	}
+	srcRel := filepath.Join("i", "2026", "06", "05", "sample.webp")
+	if err := os.MkdirAll(filepath.Dir(srcRel), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(srcRel, validWebP, 0644); err != nil {
+		t.Fatalf("write webp: %v", err)
+	}
+
+	cfg := &config.Config{
+		Path:       "/i/",
+		Domain:     "https://img.example.com",
+		ThumbnailW: 64,
+		ThumbnailH: 64,
+	}
+
+	thumbPath, err := GenerateThumbnail("/i/2026/06/05/sample.webp", cfg)
+	if err != nil {
+		t.Fatalf("GenerateThumbnail(webp) error = %v", err)
+	}
+	if !strings.HasSuffix(thumbPath, ".webp.png") {
+		t.Fatalf("thumbPath = %q, want .webp.png suffix", thumbPath)
+	}
+	decoded, err := imageutil.Open(thumbPath)
+	if err != nil {
+		t.Fatalf("decode generated thumbnail: %v", err)
+	}
+	if decoded.Bounds().Dx() != 64 || decoded.Bounds().Dy() != 64 {
+		t.Fatalf("thumbnail bounds = %v, want 64x64", decoded.Bounds())
+	}
+
+	// Second call hits cache.
+	cachedPath, err := GenerateThumbnail("/i/2026/06/05/sample.webp", cfg)
+	if err != nil || cachedPath != thumbPath {
+		t.Fatalf("cached GenerateThumbnail() = (%q, %v), want %q", cachedPath, err, thumbPath)
+	}
+
+	// Deleting the original image cleans up the .webp.png cache file too.
+	if err := DeleteFileWithConfig("/i/2026/06/05/sample.webp", cfg); err != nil {
+		t.Fatalf("DeleteFileWithConfig(webp) error = %v", err)
+	}
+	if _, err := os.Stat(thumbPath); !os.IsNotExist(err) {
+		t.Fatalf("expected thumbnail %s to be deleted, stat err = %v", thumbPath, err)
+	}
+}
+
+func TestDeleteCustomFolderS3OnlyRemovesMatchedMonthMetadata(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	var deletedPaths []string
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		deletedPaths = append(deletedPaths, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer s3Server.Close()
+
+	cfg := &config.Config{
+		Domain: "https://img.example.com",
+		Path:   "/i/",
+		StorageSources: []config.StorageSourceConfig{
+			{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+			{
+				ID: "s3-a", Name: "Bucket A", Type: "s3", Enabled: true,
+				S3Endpoint: s3Server.URL, S3Region: "auto", S3Bucket: "bucket-a",
+				S3AccessKeyID: "ak", S3AccessKeySecret: "sk", S3ForcePathStyle: true,
+			},
+			{
+				ID: "s3-b", Name: "Bucket B", Type: "s3", Enabled: true,
+				S3Endpoint: s3Server.URL, S3Region: "auto", S3Bucket: "bucket-b",
+				S3AccessKeyID: "ak", S3AccessKeySecret: "sk", S3ForcePathStyle: true,
+			},
+		},
+	}
+
+	const relPath = "/i/custom/cat.jpg"
+	SaveImageMetadataWithStorage(
+		relPath, "cat.jpg", 10, "web", time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC),
+		"s3-a", "s3", "custom/cat.jpg", s3Server.URL+"/bucket-a/custom/cat.jpg", "",
+	)
+	SaveImageMetadataWithStorage(
+		relPath, "cat.jpg", 20, "web", time.Date(2025, 2, 10, 0, 0, 0, 0, time.UTC),
+		"s3-b", "s3", "custom/cat.jpg", s3Server.URL+"/bucket-b/custom/cat.jpg", "",
+	)
+
+	// First delete removes newest match (2025-02 -> bucket-b) without erasing 2025-01 -> bucket-a.
+	if err := DeleteFileWithConfig(relPath, cfg); err != nil {
+		t.Fatalf("first DeleteFileWithConfig() error = %v", err)
+	}
+	if len(deletedPaths) != 1 || deletedPaths[0] != "/bucket-b/custom/cat.jpg" {
+		t.Fatalf("deletedPaths = %v, want [/bucket-b/custom/cat.jpg]", deletedPaths)
+	}
+	remaining, month, ok := FindImageMetadataWithMonth(relPath)
+	if !ok || month != "2025-01" || remaining.StorageSource != "s3-a" {
+		t.Fatalf("remaining metadata = (%+v, %q, %v), want 2025-01 / s3-a intact", remaining, month, ok)
+	}
+}
+
+func TestWebPAndWebPPngThumbnailsDoNotCollide(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	validWebP := []byte{
+		0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+		0x56, 0x50, 0x38, 0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x03, 0xc0, 0x00,
+		0x00, 0x07, 0x50, 0xbc, 0x2a, 0xd4, 0xbc, 0xff, 0x81, 0x88, 0xe8, 0x7f,
+		0x00, 0x00,
+	}
+	dir := filepath.Join("i", "2026", "06", "05")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	webpFile := filepath.Join(dir, "photo.webp")
+	pngFile := filepath.Join(dir, "photo.webp.png")
+	if err := os.WriteFile(webpFile, validWebP, 0644); err != nil {
+		t.Fatalf("write webp: %v", err)
+	}
+	// Create a valid PNG named photo.webp.png in the same directory.
+	img, err := imageutil.Open(webpFile)
+	if err != nil {
+		t.Fatalf("open webp: %v", err)
+	}
+	if err := imageutil.Save(img, pngFile, imageutil.EncodeOptions{}); err != nil {
+		t.Fatalf("save photo.webp.png: %v", err)
+	}
+
+	cfg := &config.Config{Path: "/i/", Domain: "https://img.example.com", ThumbnailW: 32, ThumbnailH: 32}
+	webpThumb, err := GenerateThumbnail("/i/2026/06/05/photo.webp", cfg)
+	if err != nil {
+		t.Fatalf("GenerateThumbnail(photo.webp) error = %v", err)
+	}
+	pngThumb, err := GenerateThumbnail("/i/2026/06/05/photo.webp.png", cfg)
+	if err != nil {
+		t.Fatalf("GenerateThumbnail(photo.webp.png) error = %v", err)
+	}
+	if webpThumb == pngThumb {
+		t.Fatalf("thumbnail cache paths collided: %q", webpThumb)
+	}
+
+	// Deleting photo.webp must NOT delete photo.webp.png's cached thumbnail.
+	if err := DeleteFileWithConfig("/i/2026/06/05/photo.webp", cfg); err != nil {
+		t.Fatalf("DeleteFileWithConfig(photo.webp) error = %v", err)
+	}
+	if _, err := os.Stat(webpThumb); !os.IsNotExist(err) {
+		t.Fatalf("expected webp thumbnail %s to be deleted", webpThumb)
+	}
+	if _, err := os.Stat(pngThumb); err != nil {
+		t.Fatalf("expected photo.webp.png thumbnail %s to remain intact, err = %v", pngThumb, err)
 	}
 }
