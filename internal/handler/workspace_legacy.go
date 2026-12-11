@@ -57,7 +57,13 @@ func isHex32(id string) bool {
 }
 
 func isValidLegacyFolderQuery(folder string) bool {
-	return folder == "" || (folder != "." && fs.ValidPath(folder) && !service.IsInternalStoragePath(folder))
+	if folder == "" {
+		return true
+	}
+	if folder == "." || strings.Contains(folder, `\`) || !fs.ValidPath(folder) || !filepath.IsLocal(filepath.FromSlash(folder)) {
+		return false
+	}
+	return !service.IsInternalStoragePath(folder)
 }
 
 func addLegacyFolder(folders map[string]workspaceFolder, name string) {
@@ -189,18 +195,18 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 		}
 	}
 
+	rootFS := os.DirFS(root)
 	if folder != nil {
 		target := *folder
-		dirPath := root
-		webpDirPath := filepath.Join(root, "webp")
+		dirName := "."
+		webpDirName := "webp"
 		relPrefix := ""
 		if target != "" {
-			sub := filepath.FromSlash(target)
-			dirPath = filepath.Join(root, sub)
-			webpDirPath = filepath.Join(root, "webp", sub)
+			dirName = target
+			webpDirName = "webp/" + target
 			relPrefix = target + "/"
 		}
-		if entries, err := os.ReadDir(dirPath); err == nil {
+		if entries, err := fs.ReadDir(rootFS, dirName); err == nil {
 			for _, entry := range entries {
 				if entry.IsDir() {
 					continue
@@ -212,7 +218,7 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 				recordFile(rel, false, entry)
 			}
 		}
-		if entries, err := os.ReadDir(webpDirPath); err == nil {
+		if entries, err := fs.ReadDir(rootFS, webpDirName); err == nil {
 			for _, entry := range entries {
 				if entry.IsDir() {
 					continue
@@ -225,7 +231,7 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 			}
 		}
 	} else {
-		_ = fs.WalkDir(os.DirFS(root), ".", func(rel string, entry fs.DirEntry, err error) error {
+		_ = fs.WalkDir(rootFS, ".", func(rel string, entry fs.DirEntry, err error) error {
 			if err != nil || rel == "." {
 				return nil
 			}
@@ -409,22 +415,21 @@ func hasNonWebPSibling(root, logicalWebP string) bool {
 // hasLegacyFolder checks whether a single legacy folder exists without walking
 // unrelated directories or loading all images.
 func hasLegacyFolder(cfg *config.Config, folder string) bool {
-	if folder == "" || service.IsInternalStoragePath(folder) {
+	if folder == "" || !isValidLegacyFolderQuery(folder) {
 		return false
 	}
 	prefix := legacyStoragePrefix(cfg)
-	root := "." + prefix
-	sub := filepath.FromSlash(folder)
+	rootFS := os.DirFS("." + prefix)
 
-	if info, err := os.Stat(filepath.Join(root, sub)); err == nil && info.IsDir() {
+	if info, err := fs.Stat(rootFS, folder); err == nil && info.IsDir() {
 		return true
 	}
 
-	webpDir := filepath.Join(root, "webp", sub)
-	if info, err := os.Stat(webpDir); err == nil && info.IsDir() {
+	webpDir := "webp/" + folder
+	if info, err := fs.Stat(rootFS, webpDir); err == nil && info.IsDir() {
 		found := false
-		_ = fs.WalkDir(os.DirFS(webpDir), ".", func(rel string, entry fs.DirEntry, err error) error {
-			if err != nil || rel == "." || entry.IsDir() {
+		_ = fs.WalkDir(rootFS, webpDir, func(rel string, entry fs.DirEntry, err error) error {
+			if err != nil || rel == webpDir || entry.IsDir() {
 				return nil
 			}
 			if entry.Type().IsRegular() && strings.EqualFold(path.Ext(rel), ".webp") {

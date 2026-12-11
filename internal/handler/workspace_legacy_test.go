@@ -214,3 +214,26 @@ func TestLegacyWorkspaceResolvesAWSS3URLWhenMetadataURLIsEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestIsValidLegacyFolderQueryRejectsTraversalAndBackslashes(t *testing.T) {
+	for _, bad := range []string{
+		".",
+		"..",
+		"../secret",
+		"2024/../secret",
+		`..\secret`,
+		`2024\02`,
+		"/etc",
+		"cache",
+		"webp",
+	} {
+		if isValidLegacyFolderQuery(bad) {
+			t.Errorf("isValidLegacyFolderQuery(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"", "2024", "2024/02/03", "legacy%folder"} {
+		if !isValidLegacyFolderQuery(good) {
+			t.Errorf("isValidLegacyFolderQuery(%q) = false, want true", good)
+		}
+	}
+}
