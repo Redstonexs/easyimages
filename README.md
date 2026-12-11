@@ -1,6 +1,6 @@
 # EasyImage
 
-[![Go](https://img.shields.io/badge/go-1.27.4+-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/go-1.27.5+-00ADD8.svg)](https://go.dev/)
 [![Release](https://img.shields.io/github/v/release/Redstonexs/easyimages)](https://github.com/Redstonexs/easyimages/releases)
 [![License](https://img.shields.io/badge/license-GPL_V2.0-yellowgreen.svg)](LICENSE)
 
