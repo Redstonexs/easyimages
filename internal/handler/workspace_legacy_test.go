@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -235,5 +236,79 @@ func TestIsValidLegacyFolderQueryRejectsTraversalAndBackslashes(t *testing.T) {
 		if !isValidLegacyFolderQuery(good) {
 			t.Errorf("isValidLegacyFolderQuery(%q) = false, want true", good)
 		}
+	}
+}
+
+func TestFindLegacyImageByIDUsesNewestMonthRecordForS3(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := workspaceTestConfig()
+	cfg.StorageSources = []config.StorageSourceConfig{
+		{ID: "local", Name: "本地存储", Type: "local", Enabled: true},
+		{ID: "s3-a", Name: "Bucket A", Type: "s3", Enabled: true, S3Bucket: "bucket-a", S3Region: "us-east-1"},
+		{ID: "s3-b", Name: "Bucket B", Type: "s3", Enabled: true, S3Bucket: "bucket-b", S3Region: "us-east-1"},
+	}
+	if err := os.MkdirAll("admin/logs/metadata", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("admin/logs/metadata/2026-01.json", []byte(`{
+		"/i/custom/a.jpg": {
+			"path": "/i/custom/a.jpg",
+			"original_name": "a.jpg",
+			"size": 100,
+			"uploaded_at": "2026-01-10 12:00:00",
+			"storage_source": "s3-a",
+			"storage_type": "s3",
+			"object_key": "custom/a.jpg",
+			"url": "https://bucket-a.s3.us-east-1.amazonaws.com/custom/a.jpg"
+		}
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("admin/logs/metadata/2026-02.json", []byte(`{
+		"/i/custom/a.jpg": {
+			"path": "/i/custom/a.jpg",
+			"original_name": "a.jpg",
+			"size": 200,
+			"uploaded_at": "2026-02-10 12:00:00",
+			"storage_source": "s3-b",
+			"storage_type": "s3",
+			"object_key": "custom/a.jpg",
+			"url": "https://bucket-b.s3.us-east-1.amazonaws.com/custom/a.jpg"
+		}
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	asset, ok := findLegacyImageByID(cfg, legacyAssetID("/i/custom/a.jpg"))
+	if !ok {
+		t.Fatal("findLegacyImageByID() returned ok=false")
+	}
+	const want = "https://bucket-b.s3.us-east-1.amazonaws.com/custom/a.jpg"
+	if asset.URL != want {
+		t.Fatalf("findLegacyImageByID().URL = %q, want %q", asset.URL, want)
+	}
+}
+
+func TestReadLegacyImagesIgnoresSymlinkEscapingRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	t.Chdir(t.TempDir())
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.png"), workspaceTestPNG(t), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("i", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join("i", "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := workspaceTestConfig()
+	folder := "link"
+	images := readLegacyImages(cfg, &folder)
+	if len(images) != 0 {
+		t.Fatalf("readLegacyImages(folder=%q) returned %d items, want 0", folder, len(images))
 	}
 }

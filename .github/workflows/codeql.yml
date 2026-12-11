@@ -37,15 +37,10 @@ jobs:
         include:
           - language: go
             build-mode: autobuild
-            # EasyImage enforces storage root boundaries via custom validators
-            # (getSafePathWithConfig, SanitizePathForConfig, ValidFolderPath, etc.)
-            # that CodeQL's generic go/path-injection taint model does not recognize.
+            # Keep go/path-injection enabled; review and dismiss any validator false positives per alert in GitHub.
             config: |
               paths-ignore:
                 - '**/*_test.go'
-              query-filters:
-                - exclude:
-                    id: go/path-injection
           - language: javascript-typescript
             build-mode: none
             config: |

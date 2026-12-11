@@ -123,3 +123,62 @@ func TestAutoMigrateSkipsWhenGoConfigAlreadyInstalled(t *testing.T) {
 		t.Fatalf("unmigrated config.php should be left untouched when migration is skipped: %v", err)
 	}
 }
+
+func TestAutoMigrateLeavesConfigAndLockAbsentWhenAPIKeyParseFails(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPHP := filepath.Join("config", "config.php")
+	apiPHP := filepath.Join("config", "api_key.php")
+	if err := os.WriteFile(cfgPHP, []byte("<?php $config = Array('domain' => 'https://img.example.com', 'password' => 'abc');"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apiPHP, []byte("<?php $config = Array('broken' => 'unterminated"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := AutoMigrate()
+	if err == nil || migrated {
+		t.Fatalf("AutoMigrate() = (%v, %v), want (false, error)", migrated, err)
+	}
+	for _, shouldNotExist := range []string{
+		filepath.Join("config", "config.json"),
+		filepath.Join("config", "api_key.json"),
+	} {
+		if _, statErr := os.Stat(shouldNotExist); !os.IsNotExist(statErr) {
+			t.Fatalf("%s should not exist when api_key.php parse fails, err=%v", shouldNotExist, statErr)
+		}
+	}
+	for _, shouldRemain := range []string{cfgPHP, apiPHP} {
+		if _, statErr := os.Stat(shouldRemain); statErr != nil {
+			t.Fatalf("%s should be preserved on failure: %v", shouldRemain, statErr)
+		}
+	}
+}
+
+func TestAutoMigratePreservesGuestPHPOnParseError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPHP := filepath.Join("config", "config.php")
+	guestPHP := filepath.Join("config", "config.guest.php")
+	if err := os.WriteFile(cfgPHP, []byte("<?php $config = Array('domain' => 'https://img.example.com', 'password' => 'abc');"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestPHP, []byte("<?php $guestConfig = Array('broken' => 'unterminated"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := AutoMigrate()
+	if err != nil || !migrated {
+		t.Fatalf("AutoMigrate() = (%v, %v), want (true, nil)", migrated, err)
+	}
+	if _, statErr := os.Stat(guestPHP); statErr != nil {
+		t.Fatalf("broken %s must be preserved on parse error: %v", guestPHP, statErr)
+	}
+	if _, statErr := os.Stat(cfgPHP); !os.IsNotExist(statErr) {
+		t.Fatalf("migrated %s should be removed, err=%v", cfgPHP, statErr)
+	}
+}

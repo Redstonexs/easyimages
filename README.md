@@ -77,13 +77,13 @@ curl -X POST http://localhost:8080/api/index \
 └── admin/logs/              # 运行时日志，不提交
 ```
 
-运行态文件不会提交到仓库：`config/config.json`、`config/api_key.json`、`config/*.php`、`config/install.lock`、`admin/logs/` 和 `i/`。
+运行态文件不会提交到仓库：`config/config.json`、`config/api_key.json`、`config/*.php`、`admin/logs/` 和 `i/`。
 
 图片库账号、目录、配额和图片文件保存在 `admin/logs/workspace/`。管理员可在图片库按目录查看旧图，直接复制原图和已有的 WebP 链接。旧图片、S3 对象和原有上传接口沿用原来的存储与链接。图片库用法见 [API 文档](docs/API.md#图片库-api-v1)。
 
 ## 配置和迁移
 
-全新安装时无需手写配置，安装流程会生成 `config/config.json` 和 `config/install.lock`。
+全新安装时无需手写配置，安装流程会生成 `config/config.json`。
 
 从 PHP 版本迁移时，先自行备份旧站点文件，再把旧站点的 `config.php`（以及可选的 `api_key.php`）复制到 `config/` 后启动 Go 服务：
 
@@ -93,7 +93,7 @@ cp /path/to/php/config/api_key.php config/
 ./easyimage
 ```
 
-启动时会自动解析 PHP 数组配置，生成 Go JSON 配置与 `config/install.lock`，并在写入成功后自动删除旧的 `.php` 文件（若解析失败则会保留原文件）。完整说明见 [从PHP迁移到Go版本](docs/从PHP迁移到Go版本.md)。
+启动时会自动解析 PHP 数组配置，生成 Go JSON 配置，并在写入成功后自动删除旧的 `.php` 文件（若解析失败则会保留原文件）。完整说明见 [从PHP迁移到Go版本](docs/从PHP迁移到Go版本.md)。
 
 ## 开发命令
 

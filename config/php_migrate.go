@@ -31,7 +31,11 @@ func AutoMigrate() (bool, error) {
 		return false, nil
 	}
 
-	var migratedFiles []string
+	var (
+		goConfig      *Config
+		apiKeys       map[string]*APIKey
+		migratedFiles []string
+	)
 
 	if hasConfig {
 		phpConfig, err := parsePHPConfigFile(legacyPHPConfigFile)
@@ -41,14 +45,7 @@ func AutoMigrate() (bool, error) {
 		if len(phpConfig) == 0 {
 			return false, fmt.Errorf("parse %s: no configuration entries found", legacyPHPConfigFile)
 		}
-
-		goConfig := convertPHPToGoConfig(phpConfig)
-		if err := Save(goConfig); err != nil {
-			return false, fmt.Errorf("save config/config.json: %w", err)
-		}
-		if err := writeFileAtomic("config/install.lock", []byte("installed from PHP migration"), 0644); err != nil {
-			return false, fmt.Errorf("write config/install.lock: %w", err)
-		}
+		goConfig = convertPHPToGoConfig(phpConfig)
 		migratedFiles = append(migratedFiles, legacyPHPConfigFile)
 	}
 
@@ -57,18 +54,31 @@ func AutoMigrate() (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("parse %s: %w", legacyPHPAPIKeyFile, err)
 		}
-		keys := convertPHPToAPIKeys(phpKeys)
-		if err := SaveAPIKeys(keys); err != nil {
-			return false, fmt.Errorf("save config/api_key.json: %w", err)
-		}
+		apiKeys = convertPHPToAPIKeys(phpKeys)
 		migratedFiles = append(migratedFiles, legacyPHPAPIKeyFile)
 	}
 
 	if hasGuest {
-		if guests, err := parsePHPConfigFile(legacyPHPGuestFile); err == nil && len(guests) > 0 {
-			log.Printf("[Migrate] 检测到 %d 个旧版 PHP 上传者账号（%s）；Go 版本已改用工作区账号管理，将清理旧 PHP 文件", len(guests), legacyPHPGuestFile)
+		guests, err := parsePHPConfigFile(legacyPHPGuestFile)
+		if err != nil {
+			log.Printf("[Migrate] Warning: failed to parse %s, keeping file untouched: %v", legacyPHPGuestFile, err)
+		} else {
+			if len(guests) > 0 {
+				log.Printf("[Migrate] 检测到 %d 个旧版 PHP 上传者账号（%s）；Go 版本已改用工作区账号管理，将清理旧 PHP 文件", len(guests), legacyPHPGuestFile)
+			}
+			migratedFiles = append(migratedFiles, legacyPHPGuestFile)
 		}
-		migratedFiles = append(migratedFiles, legacyPHPGuestFile)
+	}
+
+	if hasAPIKeys {
+		if err := SaveAPIKeys(apiKeys); err != nil {
+			return false, fmt.Errorf("save config/api_key.json: %w", err)
+		}
+	}
+	if hasConfig {
+		if err := Save(goConfig); err != nil {
+			return false, fmt.Errorf("save config/config.json: %w", err)
+		}
 	}
 
 	// Only remove PHP source files after all target JSON configs are safely persisted.
@@ -78,7 +88,7 @@ func AutoMigrate() (bool, error) {
 		}
 	}
 
-	return true, nil
+	return len(migratedFiles) > 0, nil
 }
 
 func fileExists(path string) bool {

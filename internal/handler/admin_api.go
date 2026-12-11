@@ -701,12 +701,13 @@ func adminRequestPath(c *gin.Context, cfg *config.Config) (string, error) {
 
 func adminFileEntries(basePath string, names []string, cfg *config.Config) []adminFileEntry {
 	files := make([]adminFileEntry, 0, len(names))
+	snap := service.OpenMetadataSnapshot()
 	for _, name := range names {
 		if !service.IsImageFile(name) {
 			continue
 		}
 		relativePath := basePath + name
-		metadata, _ := service.FindImageMetadata(relativePath)
+		metadata, _ := snap.Get(relativePath)
 		ext := strings.TrimPrefix(strings.ToUpper(filepath.Ext(name)), ".")
 		var size int64
 		var sizeHuman, modifiedAt string

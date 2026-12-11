@@ -29,7 +29,6 @@ go build -o easyimage.exe .
 打开 `http://localhost:8080/install/` 完成初始化。安装完成后会生成：
 
 - `config/config.json`
-- `config/install.lock`
 
 这些文件是运行态配置，已在 `.gitignore` 中排除。
 
@@ -61,7 +60,7 @@ go build -o easyimage .
 ./easyimage
 ```
 
-启动时会自动将 `config/*.php` 转换为 Go JSON 配置并写入 `config/install.lock`，迁移成功后自动清理原 `.php` 文件（如解析失败会保留原文件）。
+启动时会自动将 `config/*.php` 转换为 Go JSON 配置，迁移成功后自动清理原 `.php` 文件（如解析失败会保留原文件）。
 
 完整迁移说明见 [docs/从PHP迁移到Go版本.md](docs/从PHP迁移到Go版本.md)。
 

@@ -19,9 +19,9 @@
 
 ## Generated And Runtime State
 
-- Do not commit local runtime files: `config/config.json`, `config/api_key.json`, `config/*.php`, `config/install.lock`, `config/EasyImage.lock`, `config/site-icon/`, `admin/logs/`, or files under `i/` except `i/.gitkeep`.
+- Do not commit local runtime files: `config/config.json`, `config/api_key.json`, `config/*.php`, `config/EasyImage.lock`, `config/site-icon/`, `admin/logs/`, or files under `i/` except `i/.gitkeep`.
 - Do not commit `public/dist/`; missing `public/dist/.vite/manifest.json` only logs a warning and skips Vue asset tags, but the Vue UI will not mount until `npm run build` runs.
-- Dockerfile deletes generated JSON config and install locks during image build so first container start can auto-detect copied PHP configs.
+- Dockerfile deletes generated JSON config during image build so first container start can auto-detect copied PHP configs.
 
 ## Architecture Map
 
@@ -45,8 +45,8 @@
 
 ## Config And Migration
 
-- Startup skips PHP migration when `config/config.json` is installed/customized or `config/install.lock` exists.
-- The repo and Docker image do not bundle `config/*.php` files. When legacy `config/config.php`, `config/api_key.php`, or `config/config.guest.php` are placed in `config/`, startup parses them, atomically writes `config/config.json` / `config/api_key.json` and `config/install.lock`, and deletes the migrated `.php` files. On parse or write failure, the `.php` files are preserved untouched.
+- Startup skips PHP migration when `config/config.json` is installed/customized.
+- The repo and Docker image do not bundle `config/*.php` files. When legacy `config/config.php`, `config/api_key.php`, or `config/config.guest.php` are placed in `config/`, startup parses them, atomically writes `config/config.json` / `config/api_key.json`, and deletes the migrated `.php` files. On parse or write failure, the `.php` files are preserved untouched.
 - Default config values live in `config/config.go`; notable defaults are `Path=/i/`, `StoragePath=Y/m/d/`, `Port=8080`, `ListNumber=20`, `ListDate=10`, `SiteIcon=/favicon.ico`, `DefaultStorageSource=local`, and new installs `MustLogin=1`.
 - Private upload mode is the existing `MustLogin` field: anonymous `GET /` redirects to `/admin/index?redirect=%2F`, while `/app/upload` and chunk routes keep `middleware.CheckLogin(cfg)` JSON 401 behavior for XHR; API upload stays token-authenticated and is not gated by `MustLogin`.
 - Keep `MustLogin=1` in `getDefaultConfig()` for new installs only; do not set it in `setDefaults()` or old `mustLogin:0` configs would be silently changed.

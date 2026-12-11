@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -162,5 +163,42 @@ func TestConfigUpdateAndSnapshotConcurrentRace(t *testing.T) {
 	}
 	if cfg.Title != "v0" {
 		t.Fatalf("base cfg was mutated in place: Title=%q", cfg.Title)
+	}
+}
+
+func TestHasInstalledOrCustomizedGoConfigIgnoresInstallLock(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("config", "install.lock"), []byte("installed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if HasInstalledOrCustomizedGoConfig() {
+		t.Fatal("HasInstalledOrCustomizedGoConfig() = true with only install.lock, want false")
+	}
+
+	if err := Save(getDefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if HasInstalledOrCustomizedGoConfig() {
+		t.Fatal("HasInstalledOrCustomizedGoConfig() = true with default config.json + install.lock, want false")
+	}
+
+	for name, mutate := range map[string]func(*Config){
+		"custom domain":   func(c *Config) { c.Domain = "https://img.example.com" },
+		"custom user":     func(c *Config) { c.User = "alice" },
+		"custom password": func(c *Config) { c.Password = "$2a$10$customhash" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := getDefaultConfig()
+			mutate(cfg)
+			if err := Save(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if !HasInstalledOrCustomizedGoConfig() {
+				t.Fatalf("HasInstalledOrCustomizedGoConfig() = false for %s, want true", name)
+			}
+		})
 	}
 }

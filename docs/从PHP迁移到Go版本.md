@@ -36,9 +36,9 @@ docker-compose logs -f
 
 启动时会执行：
 
-1. 检测 `config/` 目录下是否存在旧版 `config.php`、`api_key.php`、`config.guest.php`（若已存在已安装的 `config/config.json` 或 `config/install.lock` 则跳过）。
+1. 检测 `config/` 目录下是否存在旧版 `config.php`、`api_key.php`、`config.guest.php`（若已存在已安装的 `config/config.json` 则跳过）。
 2. 解析 PHP 数组配置（支持多行与嵌套数组语法）。
-3. 原子写入 `config/config.json`、`config/api_key.json` 并创建 `config/install.lock`。
+3. 原子写入 `config/config.json`、`config/api_key.json`。
 4. 全部写入成功后，自动删除已迁移的 `config/*.php` 文件（若解析或写入失败，原 `.php` 文件保持不动）。
 5. 确保 `i/` 和 `admin/logs/` 运行目录存在。
 
@@ -124,7 +124,7 @@ http://your-domain.com/i/2024/01/01/xxx.jpg
 pkill easyimage
 cp config_backup/config.php config/
 cp config_backup/api_key.php config/
-rm -f config/config.json config/api_key.json config/install.lock
+rm -f config/config.json config/api_key.json
 ```
 
 然后按旧 Web 服务器配置重新启动 PHP 版本。
@@ -133,7 +133,7 @@ rm -f config/config.json config/api_key.json config/install.lock
 
 ### 自动迁移没有触发
 
-确认 `config/` 目录下存在 `config.php`（或 `api_key.php`），同时不存在已安装的 `config/config.json` 和 `config/install.lock`。
+确认 `config/` 目录下存在 `config.php`（或 `api_key.php`），同时不存在已安装的 `config/config.json`。
 
 ### API 调用失败
 

@@ -200,6 +200,8 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
   const accountRequestRef = useRef(0)
   const ownerRef = useRef(owner)
   ownerRef.current = owner
+  const folderFilterRef = useRef(folderFilter)
+  folderFilterRef.current = folderFilter
   const cursorRef = useRef(cursor)
   cursorRef.current = cursor
 
@@ -374,6 +376,7 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
 
   const loadImages = useCallback(async (targetOwner: string, targetFolder: string | null, more = false, force = false) => {
     if (!targetOwner) return
+    if (targetOwner !== ownerRef.current || targetFolder !== folderFilterRef.current) return
     const request = ++imageRequestRef.current
     const reqCursor = more ? cursorRef.current : ''
     const key = imagesCacheKey(targetOwner, targetFolder)
@@ -392,12 +395,12 @@ export default function WorkspaceLibrary({ isAdmin, maxUploadSize, onNotice }: W
       const data = more || force
         ? await workspaceApi.images(targetOwner, targetFolder, reqCursor)
         : await fetchCached(key, () => workspaceApi.images(targetOwner, targetFolder, ''), 5_000)
-      if (request !== imageRequestRef.current) return
+      if (request !== imageRequestRef.current || ownerRef.current !== targetOwner || folderFilterRef.current !== targetFolder) return
       setImages(prev => (more ? [...prev, ...data.items] : data.items))
       setCursor(data.next_cursor)
       setHasLoadedImages(true)
     } catch (err) {
-      if (request === imageRequestRef.current) {
+      if (request === imageRequestRef.current && ownerRef.current === targetOwner && folderFilterRef.current === targetFolder) {
         if (!more) {
           setImages([])
           setCursor('')

@@ -47,6 +47,11 @@ func TestPublicURLFallsBackToAWSDefaultEndpoint(t *testing.T) {
 			want:   "https://s3.ap-northeast-1.amazonaws.com/my-bucket/2026/06/05/photo.jpg",
 		},
 		{
+			name:   "aws dotted bucket uses path-style for TLS match",
+			source: config.StorageSourceConfig{S3Bucket: "my.bucket", S3Region: "us-east-1"},
+			want:   "https://s3.us-east-1.amazonaws.com/my.bucket/2026/06/05/photo.jpg",
+		},
+		{
 			name:   "aws china region",
 			source: config.StorageSourceConfig{S3Bucket: "my-bucket", S3Region: "cn-north-1"},
 			want:   "https://my-bucket.s3.cn-north-1.amazonaws.com.cn/2026/06/05/photo.jpg",

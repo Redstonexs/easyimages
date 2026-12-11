@@ -145,3 +145,39 @@ func TestOriginalUploadNameStripsClientPath(t *testing.T) {
 		})
 	}
 }
+
+func TestMetadataSnapshotAndLookupPreferNewestMonthWithoutDuplicates(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	const customPath = "/i/custom/a.jpg"
+	SaveImageMetadataWithStorage(
+		customPath, "a.jpg", 10, "web", time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC),
+		"s3-a", "s3", "custom/a.jpg", "https://bucket-a.example.test/custom/a.jpg", "",
+	)
+	SaveImageMetadataWithStorage(
+		customPath, "a.jpg", 20, "web", time.Date(2026, 2, 10, 0, 0, 0, 0, time.UTC),
+		"s3-b", "s3", "custom/a.jpg", "https://bucket-b.example.test/custom/a.jpg", "",
+	)
+
+	meta, month, ok := FindImageMetadataWithMonth(customPath)
+	if !ok || month != "2026-02" || meta.StorageSource != "s3-b" {
+		t.Fatalf("FindImageMetadataWithMonth() = (%+v, %q, %v), want 2026-02 / s3-b", meta, month, ok)
+	}
+
+	snap := OpenMetadataSnapshot()
+	got, ok := snap.Get(customPath)
+	if !ok || got.StorageSource != "s3-b" {
+		t.Fatalf("snap.Get() = (%+v, %v), want s3-b", got, ok)
+	}
+
+	var visits []string
+	snap.ForEach(func(p string, record ImageMetadata) bool {
+		if p == customPath {
+			visits = append(visits, record.StorageSource)
+		}
+		return true
+	})
+	if len(visits) != 1 || visits[0] != "s3-b" {
+		t.Fatalf("snap.ForEach() visited %v, want [s3-b] once", visits)
+	}
+}

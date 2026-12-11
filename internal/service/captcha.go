@@ -88,8 +88,8 @@ func capConfigured(cfg *config.Config) bool {
 }
 
 var (
-	captchaHMACMu     sync.RWMutex
-	captchaHMACSecret string
+	captchaHMACMu      sync.RWMutex
+	captchaHMACSecret  string
 	captchaHMACDerived []byte
 )
 

@@ -35,4 +35,3 @@ func (h *LegacyPasswordHasher) GetHash(password string) string {
 	passwordHash := sha256.Sum256([]byte(password))
 	return hex.EncodeToString(passwordHash[:])
 }
-

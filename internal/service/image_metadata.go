@@ -107,8 +107,8 @@ func GetImageMetadata(relativePath string) (ImageMetadata, bool) {
 	return metadata, ok
 }
 
-// FindImageMetadata looks up metadata for relativePath, trying the path's
-// implied month first and falling back across all months for custom folders.
+// FindImageMetadata looks up metadata for relativePath, using the path's
+// explicit YYYY/MM month when present or the latest matching monthly record.
 func FindImageMetadata(relativePath string) (ImageMetadata, bool) {
 	metadata, _, ok := FindImageMetadataWithMonth(relativePath)
 	return metadata, ok
@@ -120,32 +120,17 @@ func FindImageMetadataWithMonth(relativePath string) (ImageMetadata, string, boo
 	if relativePath == "" {
 		return ImageMetadata{}, "", false
 	}
-	month := metadataMonthFromPath(relativePath)
-	if metadataPath, err := safeImageMetadataMonthPath(month); err == nil {
-		if items, err := getImageMetadataMonth(metadataPath); err == nil {
-			if metadata, ok := items[relativePath]; ok {
-				return metadata, month, true
+	if month, explicit := explicitMetadataMonthFromPath(relativePath); explicit {
+		if metadataPath, err := safeImageMetadataMonthPath(month); err == nil {
+			if items, err := getImageMetadataMonth(metadataPath); err == nil {
+				if metadata, ok := items[relativePath]; ok {
+					return metadata, month, true
+				}
 			}
 		}
-	}
-	if _, explicit := explicitMetadataMonthFromPath(relativePath); explicit {
 		return ImageMetadata{}, "", false
 	}
-	snapshot := OpenMetadataSnapshot()
-	if len(snapshot.byMonth) == 0 {
-		return ImageMetadata{}, "", false
-	}
-	months := make([]string, 0, len(snapshot.byMonth))
-	for m := range snapshot.byMonth {
-		months = append(months, m)
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(months)))
-	for _, m := range months {
-		if metadata, ok := snapshot.byMonth[m][relativePath]; ok {
-			return metadata, m, true
-		}
-	}
-	return ImageMetadata{}, "", false
+	return OpenMetadataSnapshot().Lookup(relativePath)
 }
 
 // DeleteImageMetadataInMonth removes relativePath only from the specified
@@ -161,10 +146,22 @@ func DeleteImageMetadataInMonth(month, relativePath string) {
 	if err != nil {
 		return
 	}
-	deleteImageMetadataFromFileLocked(metadataPath, relativePath)
+	deleteImageMetadataFromFileLocked(metadataPath, relativePath, nil)
+}
+
+// DeleteLocalImageMetadata removes non-S3 metadata entries for relativePath
+// without disturbing S3 records in other months that share the same custom path.
+func DeleteLocalImageMetadata(relativePath string) {
+	deleteImageMetadataWithFilter(relativePath, func(metadata ImageMetadata) bool {
+		return metadata.StorageType != "s3"
+	})
 }
 
 func DeleteImageMetadata(relativePath string) {
+	deleteImageMetadataWithFilter(relativePath, nil)
+}
+
+func deleteImageMetadataWithFilter(relativePath string, shouldDelete func(ImageMetadata) bool) {
 	if relativePath == "" {
 		return
 	}
@@ -177,7 +174,7 @@ func DeleteImageMetadata(relativePath string) {
 		if err != nil {
 			return
 		}
-		deleteImageMetadataFromFileLocked(metadataPath, relativePath)
+		deleteImageMetadataFromFileLocked(metadataPath, relativePath, shouldDelete)
 		return
 	}
 
@@ -194,16 +191,20 @@ func DeleteImageMetadata(relativePath string) {
 		if !ok || !file.Type().IsRegular() || !isValidMetadataMonth(month) {
 			continue
 		}
-		deleteImageMetadataFromFileLocked(filepath.Join(absDir, file.Name()), relativePath)
+		deleteImageMetadataFromFileLocked(filepath.Join(absDir, file.Name()), relativePath, shouldDelete)
 	}
 }
 
-func deleteImageMetadataFromFileLocked(metadataPath, relativePath string) {
+func deleteImageMetadataFromFileLocked(metadataPath, relativePath string, shouldDelete func(ImageMetadata) bool) {
 	items, err := loadImageMetadataMonthLocked(metadataPath)
 	if err != nil || len(items) == 0 {
 		return
 	}
-	if _, ok := items[relativePath]; !ok {
+	metadata, ok := items[relativePath]
+	if !ok {
+		return
+	}
+	if shouldDelete != nil && !shouldDelete(metadata) {
 		return
 	}
 	next := maps.Clone(items)
@@ -253,12 +254,12 @@ func ListImageMetadataForDate(datePath string, sortDesc bool) []ImageMetadata {
 // MetadataSnapshot provides lock-free, zero-copy read access across every
 // cached monthly metadata file without merging all entries into a new map.
 type MetadataSnapshot struct {
-	byMonth map[string]map[string]ImageMetadata
-	months  []map[string]ImageMetadata
+	byMonth    map[string]map[string]ImageMetadata
+	monthNames []string
 }
 
 // OpenMetadataSnapshot collects references to the current immutable monthly
-// metadata maps.
+// metadata maps ordered from newest month to oldest.
 func OpenMetadataSnapshot() MetadataSnapshot {
 	files, err := os.ReadDir(imageMetadataDir)
 	if err != nil || len(files) == 0 {
@@ -270,8 +271,8 @@ func OpenMetadataSnapshot() MetadataSnapshot {
 	}
 
 	snapshot := MetadataSnapshot{
-		byMonth: make(map[string]map[string]ImageMetadata, len(files)),
-		months:  make([]map[string]ImageMetadata, 0, len(files)),
+		byMonth:    make(map[string]map[string]ImageMetadata, len(files)),
+		monthNames: make([]string, 0, len(files)),
 	}
 	for _, file := range files {
 		month, ok := strings.CutSuffix(file.Name(), ".json")
@@ -287,35 +288,61 @@ func OpenMetadataSnapshot() MetadataSnapshot {
 			continue
 		}
 		snapshot.byMonth[month] = items
-		snapshot.months = append(snapshot.months, items)
+		snapshot.monthNames = append(snapshot.monthNames, month)
 	}
+	sort.Sort(sort.Reverse(sort.StringSlice(snapshot.monthNames)))
 	return snapshot
 }
 
-// Get returns the metadata entry for relativePath, checking its implied month first.
-func (s MetadataSnapshot) Get(relativePath string) (ImageMetadata, bool) {
-	if len(s.months) == 0 {
-		return ImageMetadata{}, false
+// Lookup returns the metadata entry and its YYYY-MM month for relativePath.
+// Paths with an explicit YYYY/MM segment only check that month; custom paths
+// resolve to the newest matching month.
+func (s MetadataSnapshot) Lookup(relativePath string) (ImageMetadata, string, bool) {
+	if relativePath == "" || len(s.monthNames) == 0 {
+		return ImageMetadata{}, "", false
 	}
 	if month, ok := explicitMetadataMonthFromPath(relativePath); ok {
 		if items := s.byMonth[month]; items != nil {
 			if metadata, found := items[relativePath]; found {
-				return metadata, true
+				return metadata, month, true
 			}
 		}
+		return ImageMetadata{}, "", false
 	}
-	for _, items := range s.months {
-		if metadata, found := items[relativePath]; found {
-			return metadata, true
+	for _, month := range s.monthNames {
+		if metadata, found := s.byMonth[month][relativePath]; found {
+			return metadata, month, true
 		}
 	}
-	return ImageMetadata{}, false
+	return ImageMetadata{}, "", false
 }
 
-// ForEach iterates over all metadata entries until fn returns false.
+// Get returns the metadata entry for relativePath, matching Lookup semantics.
+func (s MetadataSnapshot) Get(relativePath string) (ImageMetadata, bool) {
+	metadata, _, ok := s.Lookup(relativePath)
+	return metadata, ok
+}
+
+// ForEach iterates over metadata entries in descending month order, visiting
+// each path at most once with the same record Lookup returns.
 func (s MetadataSnapshot) ForEach(fn func(path string, metadata ImageMetadata) bool) {
-	for _, items := range s.months {
+	if len(s.monthNames) == 0 {
+		return
+	}
+	seen := make(map[string]bool)
+	for _, month := range s.monthNames {
+		items := s.byMonth[month]
 		for p, metadata := range items {
+			if explicitMonth, ok := explicitMetadataMonthFromPath(p); ok {
+				if explicitMonth != month {
+					continue
+				}
+			} else {
+				if seen[p] {
+					continue
+				}
+				seen[p] = true
+			}
 			if !fn(p, metadata) {
 				return
 			}
@@ -327,8 +354,8 @@ func (s MetadataSnapshot) ForEach(fn func(path string, metadata ImageMetadata) b
 func LoadImageMetadata() map[string]ImageMetadata {
 	snapshot := OpenMetadataSnapshot()
 	total := 0
-	for _, items := range snapshot.months {
-		total += len(items)
+	for _, month := range snapshot.monthNames {
+		total += len(snapshot.byMonth[month])
 	}
 	result := make(map[string]ImageMetadata, total)
 	snapshot.ForEach(func(p string, metadata ImageMetadata) bool {

@@ -38,7 +38,7 @@ COPY . .
 COPY --from=frontend /build/public/dist ./public/dist
 
 # 删除可能存在的默认配置文件（避免干扰迁移检测）
-RUN rm -f config/config.json config/config.guest.json config/api_key.json config/install.lock
+RUN rm -f config/config.json config/config.guest.json config/api_key.json
 
 # 编译（原生交叉编译并通过 ldflags 注入版本号）
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X easyimage/config.Version=${VERSION}" -o easyimage .

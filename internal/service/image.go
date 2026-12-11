@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/draw"
@@ -249,13 +251,74 @@ func BuildUploadTarget(originalFilename string, cfg *config.Config, source confi
 	storagePath = strings.Replace(storagePath, "m", fmt.Sprintf("%02d", now.Month()), 1)
 	storagePath = strings.Replace(storagePath, "d", fmt.Sprintf("%02d", now.Day()), 1)
 	baseName := GenerateFileName(strings.TrimSuffix(originalName, filepath.Ext(originalName)), cfg.ImgName)
-	fileName := baseName + "." + ext
-	relativePath := cfg.Path + storagePath + fileName
+	baseName, fileName, relativePath := reserveUniqueUploadTarget(baseName, ext, storagePath, cfg, now)
 	objectKey, err := storage.ObjectKey(source, relativePath)
 	if err != nil {
 		return UploadTarget{}, err
 	}
 	return UploadTarget{OriginalName: originalName, BaseName: baseName, Ext: ext, StoragePath: storagePath, FileName: fileName, RelativePath: relativePath, ObjectKey: objectKey, UploadedAt: now}, nil
+}
+
+var uploadReservations = struct {
+	mu sync.Mutex
+	m  map[string]time.Time
+}{
+	m: make(map[string]time.Time),
+}
+
+func reserveUniqueUploadTarget(baseName, ext, storagePath string, cfg *config.Config, now time.Time) (chosenBase, fileName, relativePath string) {
+	uploadReservations.mu.Lock()
+	defer uploadReservations.mu.Unlock()
+
+	if len(uploadReservations.m) > 512 {
+		cutoff := now.Add(-24 * time.Hour)
+		for k, ts := range uploadReservations.m {
+			if ts.Before(cutoff) {
+				delete(uploadReservations.m, k)
+			}
+		}
+	}
+
+	for attempt := 0; attempt < 128; attempt++ {
+		switch {
+		case attempt == 0:
+			chosenBase = baseName
+		case attempt < 100:
+			chosenBase = fmt.Sprintf("%s-%d", baseName, attempt)
+		default:
+			var buf [4]byte
+			_, _ = rand.Read(buf[:])
+			chosenBase = baseName + "-" + hex.EncodeToString(buf[:])
+		}
+		fileName = chosenBase + "." + ext
+		relativePath = cfg.Path + storagePath + fileName
+		reservationKey := relativePath
+		safePath, pathErr := getSafePathWithConfig(relativePath, cfg)
+		if pathErr == nil {
+			reservationKey = safePath
+		}
+
+		if ts, reserved := uploadReservations.m[reservationKey]; reserved && now.Sub(ts) < 24*time.Hour {
+			continue
+		}
+		if pathErr == nil {
+			if _, statErr := os.Lstat(safePath); statErr == nil {
+				continue
+			}
+		}
+		if _, exists := FindImageMetadata(relativePath); exists {
+			continue
+		}
+		uploadReservations.m[reservationKey] = now
+		return chosenBase, fileName, relativePath
+	}
+
+	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	chosenBase = baseName + "-" + hex.EncodeToString(buf[:])
+	fileName = chosenBase + "." + ext
+	relativePath = cfg.Path + storagePath + fileName
+	return chosenBase, fileName, relativePath
 }
 
 // defaultAllowedExtensions is used when config.Extensions is empty.

@@ -16,6 +16,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -340,8 +341,9 @@ func deriveKey(secret []byte, salt []byte) ([]byte, error) {
 	return key, nil
 }
 
-// EncryptHash 加密路径
-func EncryptHash(data string, secret string) string {
+const tokenV2Prefix = "v2."
+
+func sealToken(data, secret, purpose string) string {
 	salt := []byte("easyimage-url-encrypt")
 	key, err := deriveKey([]byte(secret), salt)
 	if err != nil {
@@ -353,19 +355,58 @@ func EncryptHash(data string, secret string) string {
 		return ""
 	}
 
-	plaintext := []byte(data)
-	ciphertext := make([]byte, aes.BlockSize+len(plaintext))
-	iv := ciphertext[:aes.BlockSize]
-	rand.Read(iv)
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return ""
+	}
 
-	stream := cipher.NewCFBEncrypter(block, iv)
-	stream.XORKeyStream(ciphertext[aes.BlockSize:], plaintext)
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return ""
+	}
 
-	return base64.URLEncoding.EncodeToString(ciphertext)
+	sealed := aead.Seal(nonce, nonce, []byte(data), []byte("easyimage:"+purpose))
+	return tokenV2Prefix + base64.RawURLEncoding.EncodeToString(sealed)
 }
 
-// DecryptHash 解密路径
-func DecryptHash(encrypted string, secret string) (string, error) {
+func openToken(token, secret, purpose string) (string, error) {
+	if !strings.HasPrefix(token, tokenV2Prefix) {
+		return "", fmt.Errorf("invalid token format")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(token, tokenV2Prefix))
+	if err != nil {
+		return "", err
+	}
+
+	salt := []byte("easyimage-url-encrypt")
+	key, err := deriveKey([]byte(secret), salt)
+	if err != nil {
+		return "", err
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+
+	nonceSize := aead.NonceSize()
+	if len(raw) < nonceSize+aead.Overhead() {
+		return "", fmt.Errorf("token too short")
+	}
+
+	plaintext, err := aead.Open(nil, raw[:nonceSize], raw[nonceSize:], []byte("easyimage:"+purpose))
+	if err != nil {
+		return "", err
+	}
+	return string(plaintext), nil
+}
+
+func legacyDecryptCFB(encrypted, secret string) (string, error) {
 	salt := []byte("easyimage-url-encrypt")
 	key, err := deriveKey([]byte(secret), salt)
 	if err != nil {
@@ -395,14 +436,27 @@ func DecryptHash(encrypted string, secret string) (string, error) {
 	return string(ciphertext), nil
 }
 
+// EncryptHash 加密路径
+func EncryptHash(data string, secret string) string {
+	return sealToken(data, secret, "delete")
+}
+
+// DecryptHash 解密路径
+func DecryptHash(encrypted string, secret string) (string, error) {
+	return openToken(encrypted, secret, "delete")
+}
+
 // EncryptHideKey 加密隐藏路径
 func EncryptHideKey(path string, hideKey string) string {
-	return EncryptHash(path, hideKey)
+	return sealToken(path, hideKey, "hide")
 }
 
 // DecryptHideKey 解密隐藏路径
 func DecryptHideKey(key string, hideKey string) (string, error) {
-	return DecryptHash(key, hideKey)
+	if strings.HasPrefix(key, tokenV2Prefix) {
+		return openToken(key, hideKey, "hide")
+	}
+	return legacyDecryptCFB(key, hideKey)
 }
 
 // GetFileList 获取文件列表
@@ -725,9 +779,7 @@ func DeleteFileWithConfig(path string, cfg *config.Config) error {
 		return err
 	}
 	cleanupCompanionFiles(cleanedPath, cfg)
-	if hasMetadata {
-		DeleteImageMetadataInMonth(metadataMonth, cleanedPath)
-	}
+	DeleteLocalImageMetadata(cleanedPath)
 	return nil
 }
 
@@ -768,12 +820,37 @@ func cleanupCompanionFiles(userPath string, cfg *config.Config) {
 		webpRel := strings.TrimSuffix(relFromBase, filepath.Ext(relFromBase)) + ".webp"
 		webpPath := filepath.Join(baseDir, "webp", webpRel)
 		_ = os.Remove(webpPath)
-		DeleteImageMetadata(strings.TrimRight(cfg.Path, "/") + "/webp/" + filepath.ToSlash(webpRel))
+		DeleteLocalImageMetadata(strings.TrimRight(cfg.Path, "/") + "/webp/" + filepath.ToSlash(webpRel))
 	}
+}
+
+func encodeRecycleName(rel string) string {
+	var b strings.Builder
+	b.Grow(len(rel))
+	for i := 0; i < len(rel); i++ {
+		ch := rel[i]
+		switch {
+		case (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-':
+			b.WriteByte(ch)
+		case ch == '/':
+			b.WriteByte('_')
+		default:
+			fmt.Fprintf(&b, "%%%02X", ch)
+		}
+	}
+	return b.String()
+}
+
+func decodeRecycleName(name string) (string, error) {
+	withSlashes := strings.ReplaceAll(name, "_", "/")
+	return url.PathUnescape(withSlashes)
 }
 
 // MoveToRecycle 移动到回收站
 func MoveToRecycle(path string, cfg *config.Config) error {
+	if cfg == nil {
+		cfg = config.Get()
+	}
 	// 提取相对路径
 	relPath := trimConfiguredOrigins(path, cfg)
 	relPath = strings.TrimPrefix(relPath, cfg.Path)
@@ -789,8 +866,8 @@ func MoveToRecycle(path string, cfg *config.Config) error {
 		return err
 	}
 
-	// 构建目标路径 - 使用安全文件名
-	fileName := sanitizeFilename(strings.ReplaceAll(relPath, "/", "_"))
+	// 构建目标路径 - 使用可逆安全编码
+	fileName := encodeRecycleName(relPath)
 	dstPath := filepath.Join(".", cfg.Path, "recycle", fileName)
 
 	// 创建回收站目录
@@ -802,25 +879,39 @@ func MoveToRecycle(path string, cfg *config.Config) error {
 		return err
 	}
 	cleanupCompanionFiles(cfg.Path+relPath, cfg)
-	DeleteImageMetadata(cfg.Path + relPath)
+	DeleteLocalImageMetadata(cfg.Path + relPath)
 	return nil
 }
 
 // RestoreFromRecycle 从回收站恢复
 func RestoreFromRecycle(name string, cfg *config.Config) error {
+	if cfg == nil {
+		cfg = config.Get()
+	}
 	// 验证文件名安全性
-	if strings.Contains(name, "..") {
-		return fmt.Errorf("invalid filename: contains path traversal")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) || filepath.Base(name) != name || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("invalid recycle filename")
 	}
 
 	// 还原路径
-	relPath := strings.ReplaceAll(name, "_", "/")
+	relPath, err := decodeRecycleName(name)
+	if err != nil || relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, `\`) {
+		return fmt.Errorf("invalid recycle filename")
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid path: contains path traversal")
+		}
+	}
+	if IsInternalStoragePath(relPath) {
+		return fmt.Errorf("invalid path: internal storage path")
+	}
 
 	// 构建源路径 - 回收站中的文件
-	srcPath := filepath.Join(".", cfg.Path, "recycle", filepath.Clean(name))
+	srcPath := filepath.Join(".", cfg.Path, "recycle", name)
 
 	// 构建目标路径 - 使用getSafePath验证
-	safeDstPath, err := getSafePath(cfg.Path + relPath)
+	safeDstPath, err := getSafePathWithConfig(cfg.Path+relPath, cfg)
 	if err != nil {
 		return err
 	}
@@ -846,6 +937,13 @@ func DeleteDirectoryWithConfig(path string, cfg *config.Config) error {
 	safePath, err := getSafePathWithConfig(path, cfg)
 	if err != nil {
 		return err
+	}
+	allowedDir, err := filepath.Abs(filepath.Join(".", cfg.Path))
+	if err != nil {
+		return fmt.Errorf("invalid config path")
+	}
+	if safePath == allowedDir {
+		return fmt.Errorf("cannot delete storage root directory")
 	}
 
 	return os.RemoveAll(safePath)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"easyimage/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,9 +19,6 @@ func TestCheckAndMigrateNoOpWithoutPHPFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join("config", "config.json")); !os.IsNotExist(err) {
 		t.Fatalf("config.json should not be created when no PHP files exist: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join("config", "install.lock")); !os.IsNotExist(err) {
-		t.Fatalf("install.lock should not be created when no PHP files exist: %v", err)
 	}
 }
 
@@ -98,8 +96,11 @@ $guestConfig=Array
 	if !strings.Contains(string(apiData), "1c17b11693cb5ec63859b091c5b9c1b2") {
 		t.Fatalf("api_key.json missing migrated token: %s", apiData)
 	}
-	if _, err := os.Stat(filepath.Join("config", "install.lock")); err != nil {
-		t.Fatalf("expected install.lock after migration: %v", err)
+	if !config.HasInstalledOrCustomizedGoConfig() {
+		t.Fatal("expected HasInstalledOrCustomizedGoConfig() to be true after migration")
+	}
+	if _, err := os.Stat(filepath.Join("config", "install.lock")); !os.IsNotExist(err) {
+		t.Fatalf("install.lock should not be created after migration, stat err=%v", err)
 	}
 	for _, removed := range []string{"config.php", "api_key.php", "config.guest.php", "php_backup"} {
 		if _, err := os.Stat(filepath.Join("config", removed)); !os.IsNotExist(err) {

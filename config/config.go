@@ -16,6 +16,7 @@ var Version = "6.2.0"
 
 const (
 	defaultDomain       = "http://127.0.0.1:8080"
+	defaultUser         = "admin"
 	defaultPasswordHash = "7676aaafb027c825bd9abab78b234070e702752f625b752e55e55b48e607e358"
 )
 
@@ -217,7 +218,8 @@ func Load() (*Config, error) {
 }
 
 // HasInstalledOrCustomizedGoConfig checks config/config.json without mutating
-// the in-memory config singleton. It is used before PHP auto-migration.
+// the in-memory config singleton. It is used for PHP auto-migration and install
+// route protection based solely on config/config.json.
 func HasInstalledOrCustomizedGoConfig() bool {
 	data, err := os.ReadFile("config/config.json")
 	if err != nil {
@@ -231,18 +233,14 @@ func HasInstalledOrCustomizedGoConfig() bool {
 	if cfg.Domain == "" {
 		cfg.Domain = defaultDomain
 	}
+	if cfg.User == "" {
+		cfg.User = defaultUser
+	}
 	if cfg.Password == "" {
 		cfg.Password = defaultPasswordHash
 	}
 
-	if cfg.Domain != defaultDomain || cfg.Password != defaultPasswordHash {
-		return true
-	}
-	if _, err := os.Stat("config/install.lock"); err == nil {
-		return true
-	}
-
-	return false
+	return cfg.Domain != defaultDomain || cfg.User != defaultUser || cfg.Password != defaultPasswordHash
 }
 
 func Save(cfg *Config) error {
@@ -556,7 +554,7 @@ func getDefaultConfig() *Config {
 		Description:          "简单图床EasyImage是一款支持多文件上传的无数据库图床",
 		Domain:               defaultDomain,
 		ImageURL:             defaultDomain,
-		User:                 "admin",
+		User:                 defaultUser,
 		Password:             defaultPasswordHash,
 		MustLogin:            1,
 		Path:                 "/i/",

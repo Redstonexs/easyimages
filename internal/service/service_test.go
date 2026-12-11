@@ -1,8 +1,13 @@
 package service
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"easyimage/config"
 	"easyimage/internal/imageutil"
+	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -364,5 +369,152 @@ func TestWebPAndWebPPngThumbnailsDoNotCollide(t *testing.T) {
 	}
 	if _, err := os.Stat(pngThumb); err != nil {
 		t.Fatalf("expected photo.webp.png thumbnail %s to remain intact, err = %v", pngThumb, err)
+	}
+}
+
+func TestMoveToRecyclePreservesS3MetadataInOtherMonths(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	const relPath = "/i/custom/shared.jpg"
+	SaveImageMetadataWithStorage(
+		relPath, "shared.jpg", 10, "web", time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC),
+		"s3-a", "s3", "custom/shared.jpg", "https://bucket-a.example.test/custom/shared.jpg", "",
+	)
+	SaveImageMetadataWithStorage(
+		relPath, "shared.jpg", 20, "web", time.Date(2025, 2, 10, 0, 0, 0, 0, time.UTC),
+		"local", "local", "custom/shared.jpg", "", "",
+	)
+
+	if err := os.MkdirAll(filepath.Join("i", "custom"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("i", "custom", "shared.jpg"), []byte("local-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{Domain: "https://img.example.com", Path: "/i/"}
+	if err := MoveToRecycle(relPath, cfg); err != nil {
+		t.Fatalf("MoveToRecycle() error = %v", err)
+	}
+
+	remaining, month, ok := FindImageMetadataWithMonth(relPath)
+	if !ok || month != "2025-01" || remaining.StorageType != "s3" || remaining.StorageSource != "s3-a" {
+		t.Fatalf("FindImageMetadataWithMonth() = (%+v, %q, %v), want 2025-01 / s3-a preserved", remaining, month, ok)
+	}
+}
+
+func TestRecycleNameRoundTripWithUnderscoresAndUnicode(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	const rel = "a_b/中文_x.jpg"
+	encoded := encodeRecycleName(rel)
+	decoded, err := decodeRecycleName(encoded)
+	if err != nil || decoded != rel {
+		t.Fatalf("decodeRecycleName(%q) = (%q, %v), want %q", encoded, decoded, err, rel)
+	}
+
+	srcPath := filepath.Join("i", filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcPath, []byte("pic"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Domain: "https://img.example.com", Path: "/i/"}
+	if err := MoveToRecycle("/i/"+rel, cfg); err != nil {
+		t.Fatalf("MoveToRecycle() error = %v", err)
+	}
+	if err := RestoreFromRecycle(encoded, cfg); err != nil {
+		t.Fatalf("RestoreFromRecycle() error = %v", err)
+	}
+	if _, err := os.Stat(srcPath); err != nil {
+		t.Fatalf("expected restored file at %s, err = %v", srcPath, err)
+	}
+}
+
+func legacyEncryptCFBForTest(data, secret string) string {
+	key, _ := deriveKey([]byte(secret), []byte("easyimage-url-encrypt"))
+	block, _ := aes.NewCipher(key)
+	ciphertext := make([]byte, aes.BlockSize+len(data))
+	_, _ = io.ReadFull(rand.Reader, ciphertext[:aes.BlockSize])
+	cipher.NewCFBEncrypter(block, ciphertext[:aes.BlockSize]).XORKeyStream(ciphertext[aes.BlockSize:], []byte(data))
+	return base64.URLEncoding.EncodeToString(ciphertext)
+}
+
+func TestDeleteHashUsesAuthenticatedTokensAndHideKeyKeepsLegacyFallback(t *testing.T) {
+	const secret = "test-secret"
+	const path = "/i/2026/01/02/pic.jpg"
+
+	token := EncryptHash(path, secret)
+	if !strings.HasPrefix(token, "v2.") {
+		t.Fatalf("EncryptHash() = %q, want v2. prefix", token)
+	}
+	got, err := DecryptHash(token, secret)
+	if err != nil || got != path {
+		t.Fatalf("DecryptHash(valid) = (%q, %v), want %q", got, err, path)
+	}
+
+	// Tamper with the token payload.
+	tampered := token[:len(token)-2] + "AA"
+	if tampered == token {
+		tampered = token[:len(token)-2] + "BB"
+	}
+	if _, err := DecryptHash(tampered, secret); err == nil {
+		t.Fatal("DecryptHash(tampered) = nil error, want rejection")
+	}
+
+	// Legacy CFB tokens must be rejected for deletion.
+	legacyDelete := legacyEncryptCFBForTest(path, secret)
+	if _, err := DecryptHash(legacyDelete, secret); err == nil {
+		t.Fatal("DecryptHash(legacy CFB) = nil error, want rejection")
+	}
+
+	// HideKey accepts both v2 and legacy CFB tokens.
+	v2Hide := EncryptHideKey(path, secret)
+	if got, err := DecryptHideKey(v2Hide, secret); err != nil || got != path {
+		t.Fatalf("DecryptHideKey(v2) = (%q, %v), want %q", got, err, path)
+	}
+	legacyHide := legacyEncryptCFBForTest(path, secret)
+	if got, err := DecryptHideKey(legacyHide, secret); err != nil || got != path {
+		t.Fatalf("DecryptHideKey(legacy CFB) = (%q, %v), want %q", got, err, path)
+	}
+}
+
+func TestBuildUploadTargetProducesUniqueNamesWithinSameSecond(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := &config.Config{
+		Path:        "/i/",
+		StoragePath: "2026/12/11/",
+		ImgName:     "date",
+		Extensions:  "jpg,png",
+	}
+	src := config.StorageSourceConfig{ID: "local", Type: "local"}
+
+	first, err := BuildUploadTarget("photo.jpg", cfg, src)
+	if err != nil {
+		t.Fatalf("first BuildUploadTarget() error = %v", err)
+	}
+	second, err := BuildUploadTarget("photo.jpg", cfg, src)
+	if err != nil {
+		t.Fatalf("second BuildUploadTarget() error = %v", err)
+	}
+	if first.RelativePath == second.RelativePath {
+		t.Fatalf("BuildUploadTarget() collided on %q", first.RelativePath)
+	}
+}
+
+func TestDeleteDirectoryWithConfigRejectsStorageRoot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(filepath.Join("i", "keep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Path: "/i/"}
+	for _, rootTarget := range []string{"/i/", "/i", "/i/."} {
+		if err := DeleteDirectoryWithConfig(rootTarget, cfg); err == nil {
+			t.Fatalf("DeleteDirectoryWithConfig(%q) = nil, want error", rootTarget)
+		}
+	}
+	if _, err := os.Stat(filepath.Join("i", "keep")); err != nil {
+		t.Fatalf("storage root contents were deleted: %v", err)
 	}
 }

@@ -86,47 +86,59 @@ func legacyFolderOf(name string) string {
 	return ""
 }
 
+func openLegacyRoot(cfg *config.Config) (fs.FS, func(), bool) {
+	prefix := legacyStoragePrefix(cfg)
+	root, err := os.OpenRoot("." + prefix)
+	if err != nil {
+		return nil, func() {}, false
+	}
+	return root.FS(), func() { _ = root.Close() }, true
+}
+
 // readLegacyFolders discovers legacy folders without stat'ing image files or
 // cloning the full metadata map.
 func readLegacyFolders(cfg *config.Config) map[string]workspaceFolder {
 	folders := make(map[string]workspaceFolder)
 	prefix := legacyStoragePrefix(cfg)
 
-	_ = fs.WalkDir(os.DirFS("."+prefix), ".", func(rel string, entry fs.DirEntry, err error) error {
-		if err != nil || rel == "." {
-			return nil
-		}
-		logical, isWebP := strings.CutPrefix(rel, "webp/")
-		if rel == "webp" && entry.IsDir() {
-			return nil
-		}
-		if service.IsInternalStoragePath(logical) {
+	if rootFS, closeRoot, ok := openLegacyRoot(cfg); ok {
+		defer closeRoot()
+		_ = fs.WalkDir(rootFS, ".", func(rel string, entry fs.DirEntry, err error) error {
+			if err != nil || rel == "." {
+				return nil
+			}
+			logical, isWebP := strings.CutPrefix(rel, "webp/")
+			if rel == "webp" && entry.IsDir() {
+				return nil
+			}
+			if service.IsInternalStoragePath(logical) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			if entry.IsDir() {
-				return fs.SkipDir
+				if !isWebP {
+					addLegacyFolder(folders, logical)
+				}
+				return nil
 			}
-			return nil
-		}
-		if entry.IsDir() {
 			if !isWebP {
-				addLegacyFolder(folders, logical)
+				return nil
+			}
+			parent := legacyFolderOf(logical)
+			if parent == "" {
+				return nil
+			}
+			if _, exists := folders[parent]; exists {
+				return nil
+			}
+			if entry.Type().IsRegular() && strings.EqualFold(path.Ext(logical), ".webp") {
+				addLegacyFolder(folders, parent)
 			}
 			return nil
-		}
-		if !isWebP {
-			return nil
-		}
-		parent := legacyFolderOf(logical)
-		if parent == "" {
-			return nil
-		}
-		if _, exists := folders[parent]; exists {
-			return nil
-		}
-		if entry.Type().IsRegular() && strings.EqualFold(path.Ext(logical), ".webp") {
-			addLegacyFolder(folders, parent)
-		}
-		return nil
-	})
+		})
+	}
 
 	service.OpenMetadataSnapshot().ForEach(func(source string, record service.ImageMetadata) bool {
 		if record.StorageType != "s3" || resolvedS3MetadataURL(cfg, record) == "" {
@@ -153,7 +165,6 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 	}
 
 	prefix := legacyStoragePrefix(cfg)
-	root := "." + prefix
 	metaIdx := service.OpenMetadataSnapshot()
 	renditions := make(map[string]workspaceAsset)
 	webpPaths := make(map[string]string)
@@ -195,62 +206,64 @@ func readLegacyImages(cfg *config.Config, folder *string) map[string]workspaceAs
 		}
 	}
 
-	rootFS := os.DirFS(root)
-	if folder != nil {
-		target := *folder
-		dirName := "."
-		webpDirName := "webp"
-		relPrefix := ""
-		if target != "" {
-			dirName = target
-			webpDirName = "webp/" + target
-			relPrefix = target + "/"
-		}
-		if entries, err := fs.ReadDir(rootFS, dirName); err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				rel := relPrefix + entry.Name()
-				if service.IsInternalStoragePath(rel) {
-					continue
-				}
-				recordFile(rel, false, entry)
+	if rootFS, closeRoot, ok := openLegacyRoot(cfg); ok {
+		defer closeRoot()
+		if folder != nil {
+			target := *folder
+			dirName := "."
+			webpDirName := "webp"
+			relPrefix := ""
+			if target != "" {
+				dirName = target
+				webpDirName = "webp/" + target
+				relPrefix = target + "/"
 			}
-		}
-		if entries, err := fs.ReadDir(rootFS, webpDirName); err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
+			if entries, err := fs.ReadDir(rootFS, dirName); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() {
+						continue
+					}
+					rel := relPrefix + entry.Name()
+					if service.IsInternalStoragePath(rel) {
+						continue
+					}
+					recordFile(rel, false, entry)
 				}
-				logical := relPrefix + entry.Name()
+			}
+			if entries, err := fs.ReadDir(rootFS, webpDirName); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() {
+						continue
+					}
+					logical := relPrefix + entry.Name()
+					if service.IsInternalStoragePath(logical) {
+						continue
+					}
+					recordFile("webp/"+logical, true, entry)
+				}
+			}
+		} else {
+			_ = fs.WalkDir(rootFS, ".", func(rel string, entry fs.DirEntry, err error) error {
+				if err != nil || rel == "." {
+					return nil
+				}
+				logical, isWebP := strings.CutPrefix(rel, "webp/")
+				if rel == "webp" && entry.IsDir() {
+					return nil
+				}
 				if service.IsInternalStoragePath(logical) {
-					continue
+					if entry.IsDir() {
+						return fs.SkipDir
+					}
+					return nil
 				}
-				recordFile("webp/"+logical, true, entry)
-			}
-		}
-	} else {
-		_ = fs.WalkDir(rootFS, ".", func(rel string, entry fs.DirEntry, err error) error {
-			if err != nil || rel == "." {
-				return nil
-			}
-			logical, isWebP := strings.CutPrefix(rel, "webp/")
-			if rel == "webp" && entry.IsDir() {
-				return nil
-			}
-			if service.IsInternalStoragePath(logical) {
 				if entry.IsDir() {
-					return fs.SkipDir
+					return nil
 				}
+				recordFile(rel, isWebP, entry)
 				return nil
-			}
-			if entry.IsDir() {
-				return nil
-			}
-			recordFile(rel, isWebP, entry)
-			return nil
-		})
+			})
+		}
 	}
 
 	used := make(map[string]bool, len(webpPaths))
@@ -295,67 +308,70 @@ func findLegacyImageByID(cfg *config.Config, id string) (workspaceAsset, bool) {
 		return workspaceAsset{}, false
 	}
 	prefix := legacyStoragePrefix(cfg)
-	root := "." + prefix
 
 	var matched workspaceAsset
 	var found bool
 
-	_ = fs.WalkDir(os.DirFS(root), ".", func(rel string, entry fs.DirEntry, err error) error {
-		if err != nil || rel == "." {
-			return nil
-		}
-		logical, isWebP := strings.CutPrefix(rel, "webp/")
-		if rel == "webp" && entry.IsDir() {
-			return nil
-		}
-		if service.IsInternalStoragePath(logical) {
-			if entry.IsDir() {
-				return fs.SkipDir
+	rootFS, closeRoot, hasRoot := openLegacyRoot(cfg)
+	if hasRoot {
+		defer closeRoot()
+		_ = fs.WalkDir(rootFS, ".", func(rel string, entry fs.DirEntry, err error) error {
+			if err != nil || rel == "." {
+				return nil
 			}
-			return nil
-		}
-		if entry.IsDir() || !entry.Type().IsRegular() {
-			return nil
-		}
-		if isWebP && !strings.EqualFold(path.Ext(logical), ".webp") {
-			return nil
-		}
-		source := prefix + rel
-		if legacyAssetID(source) != id {
-			return nil
-		}
+			logical, isWebP := strings.CutPrefix(rel, "webp/")
+			if rel == "webp" && entry.IsDir() {
+				return nil
+			}
+			if service.IsInternalStoragePath(logical) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if entry.IsDir() || !entry.Type().IsRegular() {
+				return nil
+			}
+			if isWebP && !strings.EqualFold(path.Ext(logical), ".webp") {
+				return nil
+			}
+			source := prefix + rel
+			if legacyAssetID(source) != id {
+				return nil
+			}
 
-		contentType := "image/webp"
-		if !isWebP {
-			contentType = storage.ContentType(logical)
-			if !service.IsImageFile(logical) && !strings.HasPrefix(contentType, "image/") {
+			contentType := "image/webp"
+			if !isWebP {
+				contentType = storage.ContentType(logical)
+				if !service.IsImageFile(logical) && !strings.HasPrefix(contentType, "image/") {
+					return fs.SkipAll
+				}
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil || info.Size() == 0 {
 				return fs.SkipAll
 			}
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil || info.Size() == 0 {
-			return fs.SkipAll
-		}
-		if isWebP && hasNonWebPSibling(root, logical) {
-			return fs.SkipAll
-		}
-
-		record, _ := service.FindImageMetadata(source)
-		asset := legacyAsset(cfg, source, legacyFolderOf(logical), contentType, info.Size(), info.ModTime(), record)
-		if !isWebP && !strings.EqualFold(path.Ext(rel), ".webp") {
-			webpRel := "webp/" + strings.TrimSuffix(rel, path.Ext(rel)) + ".webp"
-			if webpInfo, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(webpRel))); statErr == nil && webpInfo.Mode().IsRegular() && webpInfo.Size() > 0 {
-				webpSource := prefix + webpRel
-				webpMeta, _ := service.FindImageMetadata(webpSource)
-				asset.WebPURL = imageURLForMetadata(cfg, (&url.URL{Path: webpSource}).EscapedPath(), webpMeta)
+			if isWebP && hasNonWebPSibling(rootFS, logical) {
+				return fs.SkipAll
 			}
+
+			record, _ := service.FindImageMetadata(source)
+			asset := legacyAsset(cfg, source, legacyFolderOf(logical), contentType, info.Size(), info.ModTime(), record)
+			if !isWebP && !strings.EqualFold(path.Ext(rel), ".webp") {
+				webpRel := "webp/" + strings.TrimSuffix(rel, path.Ext(rel)) + ".webp"
+				if webpInfo, statErr := fs.Stat(rootFS, webpRel); statErr == nil && webpInfo.Mode().IsRegular() && webpInfo.Size() > 0 {
+					webpSource := prefix + webpRel
+					webpMeta, _ := service.FindImageMetadata(webpSource)
+					asset.WebPURL = imageURLForMetadata(cfg, (&url.URL{Path: webpSource}).EscapedPath(), webpMeta)
+				}
+			}
+			matched = asset
+			found = true
+			return fs.SkipAll
+		})
+		if found {
+			return matched, true
 		}
-		matched = asset
-		found = true
-		return fs.SkipAll
-	})
-	if found {
-		return matched, true
 	}
 
 	service.OpenMetadataSnapshot().ForEach(func(source string, record service.ImageMetadata) bool {
@@ -369,8 +385,10 @@ func findLegacyImageByID(cfg *config.Config, id string) (workspaceAsset, bool) {
 		if !ok || rel == "." || !fs.ValidPath(rel) || service.IsInternalStoragePath(rel) {
 			return false
 		}
-		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			return false
+		if hasRoot {
+			if info, err := fs.Stat(rootFS, rel); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				return false
+			}
 		}
 		matched = legacyAsset(cfg, source, legacyFolderOf(rel), storage.ContentType(rel), record.Size, time.Time{}, record)
 		found = true
@@ -382,14 +400,14 @@ func findLegacyImageByID(cfg *config.Config, id string) (workspaceAsset, bool) {
 // hasNonWebPSibling reports whether a regular non-empty non-WebP image shares
 // the same directory and filename stem as a WebP rendition (meaning the WebP
 // file is a paired rendition rather than an orphan asset).
-func hasNonWebPSibling(root, logicalWebP string) bool {
+func hasNonWebPSibling(rootFS fs.FS, logicalWebP string) bool {
 	parent := legacyFolderOf(logicalWebP)
 	stem := strings.TrimSuffix(path.Base(logicalWebP), path.Ext(logicalWebP))
-	dirPath := root
+	dirPath := "."
 	if parent != "" {
-		dirPath = filepath.Join(root, filepath.FromSlash(parent))
+		dirPath = parent
 	}
-	entries, err := os.ReadDir(dirPath)
+	entries, err := fs.ReadDir(rootFS, dirPath)
 	if err != nil {
 		return false
 	}
@@ -419,27 +437,28 @@ func hasLegacyFolder(cfg *config.Config, folder string) bool {
 		return false
 	}
 	prefix := legacyStoragePrefix(cfg)
-	rootFS := os.DirFS("." + prefix)
-
-	if info, err := fs.Stat(rootFS, folder); err == nil && info.IsDir() {
-		return true
-	}
-
-	webpDir := "webp/" + folder
-	if info, err := fs.Stat(rootFS, webpDir); err == nil && info.IsDir() {
-		found := false
-		_ = fs.WalkDir(rootFS, webpDir, func(rel string, entry fs.DirEntry, err error) error {
-			if err != nil || rel == webpDir || entry.IsDir() {
-				return nil
-			}
-			if entry.Type().IsRegular() && strings.EqualFold(path.Ext(rel), ".webp") {
-				found = true
-				return fs.SkipAll
-			}
-			return nil
-		})
-		if found {
+	if rootFS, closeRoot, ok := openLegacyRoot(cfg); ok {
+		defer closeRoot()
+		if info, err := fs.Stat(rootFS, folder); err == nil && info.IsDir() {
 			return true
+		}
+
+		webpDir := "webp/" + folder
+		if info, err := fs.Stat(rootFS, webpDir); err == nil && info.IsDir() {
+			found := false
+			_ = fs.WalkDir(rootFS, webpDir, func(rel string, entry fs.DirEntry, err error) error {
+				if err != nil || rel == webpDir || entry.IsDir() {
+					return nil
+				}
+				if entry.Type().IsRegular() && strings.EqualFold(path.Ext(rel), ".webp") {
+					found = true
+					return fs.SkipAll
+				}
+				return nil
+			})
+			if found {
+				return true
+			}
 		}
 	}
 

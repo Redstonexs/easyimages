@@ -493,8 +493,8 @@ func TestInstallActionRejectsOverlongOrEmptyPassword(t *testing.T) {
 			if w.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
 			}
-			if _, err := os.Stat(filepath.Join("config", "install.lock")); !os.IsNotExist(err) {
-				t.Fatalf("install.lock should not be created on rejected password, stat err = %v", err)
+			if _, err := os.Stat(filepath.Join("config", "config.json")); !os.IsNotExist(err) {
+				t.Fatalf("config.json should not be created on rejected password, stat err = %v", err)
 			}
 			if snap := config.Snapshot(cfg); snap.Password != "default-sha256-hash" || snap.User != "admin" {
 				t.Fatalf("config should remain untouched after failed install: %+v", snap)
@@ -580,5 +580,104 @@ func TestConcurrentConfigSaveAndMiddlewareReads(t *testing.T) {
 
 	if snap := config.Snapshot(cfg); snap.Title != "T15" || snap.MustLogin != 1 {
 		t.Fatalf("final snapshot = %+v", snap)
+	}
+}
+
+func TestAdminDeleteDelDirRejectsStorageRoot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(filepath.Join("i", "keep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{Path: "/i/"}
+
+	for _, target := range []string{"./", ".", "/i/", "/i/./"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		body := fmt.Sprintf(`{"url":%q,"mode":"delDir"}`, target)
+		c.Request = httptest.NewRequest(http.MethodPost, "/admin/api/delete", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		AdminDelete(cfg)(c)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("delDir(%q) status = %d, want 400; body = %s", target, w.Code, w.Body.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join("i", "keep")); err != nil {
+		t.Fatalf("storage root contents were deleted: %v", err)
+	}
+}
+
+func TestInstallActionRejectsCustomizedConfigWithoutLock(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Domain:   "https://already.example.com",
+		User:     "admin",
+		Password: "$2a$10$existingbcryptpasswordhashvalue",
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	form := url.Values{
+		"domain":   {"https://attacker.example.com"},
+		"user":     {"evil"},
+		"password": {"new-password"},
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/install/", strings.NewReader(form.Encode()))
+	c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	InstallAction(cfg)(c)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("InstallAction() status = %d, want 403; body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestInstallActionPersistsConfigWithoutLockAndBlocksReinstall(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		Domain:   "http://127.0.0.1:8080",
+		User:     "admin",
+		Password: "default-sha256-hash",
+	}
+	r := gin.New()
+	r.POST("/install/", InstallAction(cfg))
+
+	form := url.Values{
+		"domain":   {"https://img.example.com"},
+		"user":     {"root"},
+		"password": {"strong-password-123"},
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/install/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusFound {
+		t.Fatalf("first InstallAction() status = %d, want 302; body = %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join("config", "config.json")); err != nil {
+		t.Fatalf("expected config.json to be created: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join("config", "install.lock")); !os.IsNotExist(err) {
+		t.Fatalf("install.lock should not be created, stat err = %v", err)
+	}
+
+	// Second install attempt must be rejected with 403.
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/install/", strings.NewReader(form.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusForbidden {
+		t.Fatalf("second InstallAction() status = %d, want 403; body = %s", w2.Code, w2.Body.String())
 	}
 }

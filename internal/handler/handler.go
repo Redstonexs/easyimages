@@ -5,12 +5,14 @@ import (
 	"easyimage/internal/service"
 	"easyimage/internal/storage"
 	"easyimage/internal/workspace"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -827,11 +829,13 @@ func HideImage(cfg *config.Config) gin.HandlerFunc {
 	}
 }
 
+var errAlreadyInstalled = errors.New("already installed")
+
 func Install(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cfg := config.Snapshot(cfg)
 		// 检查是否已安装
-		if _, err := os.Stat("config/install.lock"); err == nil {
+		if config.HasInstalledOrCustomizedGoConfig() {
 			c.Redirect(http.StatusFound, "/")
 			return
 		}
@@ -844,8 +848,8 @@ func Install(cfg *config.Config) gin.HandlerFunc {
 
 func InstallAction(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// 检查是否已安装（防止安装锁绕过）
-		if _, err := os.Stat("config/install.lock"); err == nil {
+		// 检查是否已安装
+		if config.HasInstalledOrCustomizedGoConfig() {
 			c.JSON(http.StatusForbidden, gin.H{
 				"result":  "failed",
 				"message": "系统已安装，禁止重复安装",
@@ -867,6 +871,9 @@ func InstallAction(cfg *config.Config) gin.HandlerFunc {
 		}
 
 		if err := config.Update(cfg, func(next *config.Config) error {
+			if config.HasInstalledOrCustomizedGoConfig() {
+				return errAlreadyInstalled
+			}
 			if domain != "" {
 				next.Domain = domain
 				next.ImageURL = domain
@@ -877,18 +884,16 @@ func InstallAction(cfg *config.Config) gin.HandlerFunc {
 			next.Password = passwordHash
 			return nil
 		}); err != nil {
+			if errors.Is(err, errAlreadyInstalled) {
+				c.JSON(http.StatusForbidden, gin.H{
+					"result":  "failed",
+					"message": "系统已安装，禁止重复安装",
+				})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"result":  "failed",
 				"message": "保存配置失败",
-			})
-			return
-		}
-
-		// 创建安装锁
-		if err := os.WriteFile("config/install.lock", []byte("installed"), 0644); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"result":  "failed",
-				"message": "创建安装锁失败: " + err.Error(),
 			})
 			return
 		}
@@ -1318,7 +1323,10 @@ func AdminDelete(cfg *config.Config) gin.HandlerFunc {
 		case "delDir":
 			rel := strings.TrimPrefix(strings.TrimSpace(req.URL), cfg.Path)
 			rel = strings.Trim(rel, "/")
-			if rel == "" || strings.Contains(rel, "..") || service.IsInternalStoragePath(rel) {
+			if rel != "" {
+				rel = stdpath.Clean(rel)
+			}
+			if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.Contains(rel, `\`) || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") || service.IsInternalStoragePath(rel) {
 				c.JSON(http.StatusBadRequest, gin.H{
 					"code": 400,
 					"msg":  "无效的目录路径",

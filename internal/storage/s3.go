@@ -114,7 +114,7 @@ func PublicURL(source config.StorageSourceConfig, key string) string {
 			}
 			host = "s3." + region + "." + domain
 		}
-		if source.S3ForcePathStyle {
+		if source.S3ForcePathStyle || strings.Contains(bucket, ".") {
 			base = "https://" + host + "/" + bucket
 		} else {
 			base = "https://" + bucket + "." + host
