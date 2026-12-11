@@ -32,7 +32,7 @@
 - `internal/handler/list_payload.go` builds the payload for `/admin/api/history`.
 - `internal/service/` owns auth/session, file listing/deletion, path safety helpers, image processing, captcha, metadata, and legacy password compatibility.
 - `internal/middleware/` owns login/admin gates and hotlink protection.
-- `templates/` host Vue islands; `web/src/` is Vue/TypeScript source; `public/static/` is legacy static asset content.
+- `templates/` host React islands; `web/src/` is React/TypeScript source; `public/static/` holds the bundled text-watermark font (`pang_men_zheng_dao_biao_ti_ti_3.0.ttf`).
 
 ## Routes And Payloads
 
