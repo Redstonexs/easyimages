@@ -2,8 +2,8 @@
 set -eu
 
 npm_version=12.2.3
-glob_version=14.0.6
-minimatch_version=11.0.9
+glob_version=14.0.9
+minimatch_version=11.0.12
 temp_dir=$(mktemp -d)
 trap 'rm -rf "$temp_dir"' EXIT
 
